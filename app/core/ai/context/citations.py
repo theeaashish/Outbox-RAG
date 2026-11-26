@@ -38,6 +38,7 @@ class CitationValidator:
     Strictly rejects:
         - [0], [-1], [01] (zero, negative, leading zeros)
         - Invalid ranges: descending ([3-1]), zero-based ([0-2]), or partially/fully out of bounds ([2-7] when valid={1..5})
+        - Empty list segments ([1,,2], [1,], [,2]) when numeric citation tokens are present
         - [Source 1], [doc 1], [p. 1] (prefixed/named citations)
         - Any citation ID not in valid_citations
 
@@ -49,14 +50,13 @@ class CitationValidator:
     """
 
     _CODE_BLOCK_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
-    _BRACKET_REGEX = re.compile(r"\[([^\]\n]+)\]")
+    _BRACKET_REGEX = re.compile(r"\[([^\[\]\n]+)\]|【([^【】\n]+)】|［([^［］\n]+)］")
     _IDENTIFIER_PRECEDING_RE = re.compile(r"[A-Za-z0-9_\])]")
 
     _VALID_INT_REGEX = re.compile(r"^([1-9]\d*)$")
     _LEADING_ZERO_REGEX = re.compile(r"^0\d*$")
     _NEGATIVE_INT_REGEX = re.compile(r"^-\d+$")
 
-    _LIST_CANDIDATE_REGEX = re.compile(r"^-?\d+(?:\s*[,;]\s*-?\d+)+$")
     _RANGE_REGEX = re.compile(r"^([1-9]\d*)\s*[-–—]\s*([1-9]\d*)$")
     _FALLBACK_COMPOUND_REGEX = re.compile(r"^-?\d+\s*(?:[,\-;–—]\s*-?\d+)+$")
     _NAMED_PREFIX_REGEX = re.compile(
@@ -104,20 +104,39 @@ class CitationValidator:
             else:
                 record_invalid(token)
 
+        def validate_range(start_id: int, end_id: int, raw_token: str) -> bool:
+            span_len = end_id - start_id + 1
+            if (
+                1 <= start_id < end_id
+                and valid_citations
+                and span_len <= len(valid_citations)
+                and all(cid in valid_citations for cid in range(start_id, end_id + 1))
+            ):
+                for cid in range(start_id, end_id + 1):
+                    record_cited(cid)
+                return True
+            record_invalid(raw_token)
+            return False
+
         scan_text = self._CODE_BLOCK_RE.sub(" ", content)
 
         for match in self._BRACKET_REGEX.finditer(scan_text):
-            end_pos = match.end()
-            if end_pos < len(scan_text) and scan_text[end_pos] == "(":
-                continue
-
-            start_pos = match.start()
-            if start_pos > 0:
-                prev_char = scan_text[start_pos - 1]
-                if prev_char == "!" or self._IDENTIFIER_PRECEDING_RE.match(prev_char):
+            is_ascii_bracket = match.group(1) is not None
+            if is_ascii_bracket:
+                end_pos = match.end()
+                if end_pos < len(scan_text) and scan_text[end_pos] == "(":
                     continue
 
-            raw_inner = match.group(1).strip()
+                start_pos = match.start()
+                if start_pos > 0:
+                    prev_char = scan_text[start_pos - 1]
+                    if prev_char == "!" or self._IDENTIFIER_PRECEDING_RE.match(
+                        prev_char
+                    ):
+                        continue
+
+            raw_group = match.group(1) or match.group(2) or match.group(3)
+            raw_inner = raw_group.strip() if raw_group else ""
             if not raw_inner:
                 continue
 
@@ -127,34 +146,55 @@ class CitationValidator:
                 or self._LEADING_ZERO_REGEX.match(raw_inner)
                 or self._NEGATIVE_INT_REGEX.match(raw_inner)
             ):
+                if not is_ascii_bracket and self._VALID_INT_REGEX.match(raw_inner):
+                    format_deviations += 1
                 validate_single_token(raw_inner)
 
-            # 4. Comma/semicolon separated list e.g. [1, 2], [1; 2]
-            elif self._LIST_CANDIDATE_REGEX.match(raw_inner):
-                format_deviations += 1
-                for part in re.split(r"\s*[,;]\s*", raw_inner):
-                    validate_single_token(part.strip())
-
-            # 5. Numeric range e.g. [1-3], [1–3], [1—3]
-            elif range_match := self._RANGE_REGEX.match(raw_inner):
-                start_id = int(range_match.group(1))
-                end_id = int(range_match.group(2))
-                span_len = end_id - start_id + 1
-                if (
-                    1 <= start_id < end_id
-                    and valid_citations
-                    and span_len <= len(valid_citations)
-                    and all(
-                        cid in valid_citations for cid in range(start_id, end_id + 1)
+            # 2. Comma/semicolon separated list e.g. [1, 2], [1; 2], [1, 2-3]
+            elif (
+                "," in raw_inner or ";" in raw_inner
+            ) and not self._NAMED_PREFIX_REGEX.match(raw_inner):
+                raw_parts = [p.strip() for p in re.split(r"\s*[,;]\s*", raw_inner)]
+                has_empty_segment = not all(raw_parts)
+                is_candidate_list = not has_empty_segment and all(
+                    self._VALID_INT_REGEX.match(p)
+                    or self._RANGE_REGEX.match(p)
+                    or self._LEADING_ZERO_REGEX.match(p)
+                    or self._NEGATIVE_INT_REGEX.match(p)
+                    for p in raw_parts
+                )
+                if is_candidate_list:
+                    format_deviations += 1
+                    for part in raw_parts:
+                        if range_match := self._RANGE_REGEX.match(part):
+                            validate_range(
+                                int(range_match.group(1)),
+                                int(range_match.group(2)),
+                                part,
+                            )
+                        else:
+                            validate_single_token(part)
+                elif self._FALLBACK_COMPOUND_REGEX.match(raw_inner) or (
+                    has_empty_segment
+                    and any(
+                        self._VALID_INT_REGEX.match(p)
+                        or self._LEADING_ZERO_REGEX.match(p)
+                        or self._NEGATIVE_INT_REGEX.match(p)
+                        for p in raw_parts
                     )
                 ):
-                    format_deviations += 1
-                    for cid in range(start_id, end_id + 1):
-                        record_cited(cid)
-                else:
                     record_invalid(raw_inner)
 
-            # 6. Other malformed compound ranges or named prefixes e.g. [0-2], [1-2, 4], [Source 1]
+            # 3. Numeric range e.g. [1-3], [1–3], [1—3]
+            elif range_match := self._RANGE_REGEX.match(raw_inner):
+                if validate_range(
+                    int(range_match.group(1)),
+                    int(range_match.group(2)),
+                    raw_inner,
+                ):
+                    format_deviations += 1
+
+            # 4. Other malformed compound ranges or named prefixes e.g. [0-2], [1-2, 4], [Source 1]
             elif self._FALLBACK_COMPOUND_REGEX.match(
                 raw_inner
             ) or self._NAMED_PREFIX_REGEX.match(raw_inner):

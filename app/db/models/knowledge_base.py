@@ -53,12 +53,14 @@ class KnowledgeBase(UUIDMixin, TimestampMixin, Base):
     documents: Mapped[list[Document]] = relationship(
         back_populates="knowledge_base",
         cascade="all, delete-orphan",
+        passive_deletes=True,
         lazy="select",
     )
 
     conversations: Mapped[list[Conversation]] = relationship(
         back_populates="knowledge_base",
         cascade="all, delete-orphan",
+        passive_deletes=True,
         lazy="select",
         foreign_keys="[Conversation.knowledge_base_id]",
     )

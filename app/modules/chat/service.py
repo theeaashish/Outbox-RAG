@@ -164,6 +164,7 @@ class ChatEventStream:
     def close(self) -> None:
         """Signal cooperative cancellation and serialize generator closure."""
         self._lifecycle.request_cancel(ChatStreamCancelReason.CLIENT_DISCONNECT)
+        self._lifecycle.close_provider_stream()
         with self._lock:
             if self._closed:
                 return
@@ -601,6 +602,7 @@ class ChatService:
 
                 provider = prepared.llm_provider or self._llm_provider
                 provider_stream = provider.stream(prepared.prompt)
+                lifecycle.register_provider_stream(provider_stream)
 
                 for event in provider_stream:
                     if isinstance(event, LLMStreamDelta):

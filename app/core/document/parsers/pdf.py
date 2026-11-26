@@ -54,7 +54,7 @@ class PDFParser(DocumentParser):
 
         def emit_list() -> None:
             nonlocal list_lines
-            if len(list_lines) >= 2:
+            if list_lines:
                 blocks.append(
                     Block(
                         type=BlockType.LIST,
@@ -63,8 +63,6 @@ class PDFParser(DocumentParser):
                         block_index=block_index + len(blocks),
                     )
                 )
-            else:
-                current_paragraph.extend(list_lines)
             list_lines = []
 
         for line in lines:

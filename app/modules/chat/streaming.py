@@ -1,8 +1,24 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from enum import StrEnum
 from threading import Lock
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_close_provider_stream(provider_stream: object | None) -> None:
+    """Close a provider stream without letting socket errors escape the lifecycle."""
+
+    if provider_stream is None:
+        return
+    close = getattr(provider_stream, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            logger.debug("Failed to close provider stream", exc_info=True)
 
 
 class ChatStreamState(StrEnum):
@@ -49,6 +65,26 @@ class ChatStreamLifecycle:
         self._lock = Lock()
         self._state = ChatStreamState.STREAMING
         self._cancel_reason: ChatStreamCancelReason | None = None
+        self._provider_stream: object | None = None
+
+    def register_provider_stream(self, provider_stream: object) -> None:
+        """Register the underlying LLM provider stream to enable early socket closure."""
+        with self._lock:
+            if self._state is ChatStreamState.STREAMING:
+                self._provider_stream = provider_stream
+                return
+
+        # Cancellation (or another terminal transition) won the race while the
+        # provider stream was still initializing; close it instead of storing
+        # a stream nobody will ever consume or close.
+        _safe_close_provider_stream(provider_stream)
+
+    def close_provider_stream(self) -> None:
+        """Close the registered provider stream to unblock any pending socket reads."""
+        with self._lock:
+            provider_stream = self._provider_stream
+            self._provider_stream = None
+        _safe_close_provider_stream(provider_stream)
 
     @property
     def snapshot(self) -> ChatStreamSnapshot:
@@ -85,7 +121,11 @@ class ChatStreamLifecycle:
 
             self._state = ChatStreamState.CANCELLED
             self._cancel_reason = reason
-            return True
+            provider_stream = self._provider_stream
+            self._provider_stream = None
+
+        _safe_close_provider_stream(provider_stream)
+        return True
 
     def accept_provider_completion(self) -> bool:
         """

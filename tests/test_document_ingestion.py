@@ -10,6 +10,13 @@ import psycopg.errors
 import pytest
 from sqlalchemy.exc import IntegrityError, OperationalError
 
+from app.core.document.models import (
+    Block,
+    BlockType,
+    Chunk,
+    DocumentMetadata,
+    ParsedDocument,
+)
 from app.core.exceptions import (
     AIServiceException,
     DatabaseException,
@@ -52,10 +59,57 @@ def _build_service(
         storage.read.return_value = storage_content
 
     parser = MagicMock()
+    parser.parse.return_value = ParsedDocument(
+        metadata=DocumentMetadata(title="resume.pdf", page_count=1),
+        blocks=(
+            Block(
+                type=BlockType.PARAGRAPH,
+                text="extracted document text",
+                page_number=1,
+                block_index=0,
+            ),
+        ),
+    )
     parser.extract_text.return_value = "extracted document text"
     parser_registry.get_parser.return_value = parser
 
-    produced_chunks = chunks if chunks is not None else ["chunk-one", "chunk-two"]
+    if chunks is not None:
+        if chunks and isinstance(chunks[0], str):
+            produced_chunks = [
+                Chunk(
+                    content=c,
+                    chunk_index=i,
+                    source_block_indexes=(0,),
+                    page_start=1,
+                    page_end=1,
+                    char_start=None,
+                    char_end=None,
+                )
+                for i, c in enumerate(chunks)
+            ]
+        else:
+            produced_chunks = chunks
+    else:
+        produced_chunks = [
+            Chunk(
+                content="chunk-one",
+                chunk_index=0,
+                source_block_indexes=(0,),
+                page_start=1,
+                page_end=1,
+                char_start=None,
+                char_end=None,
+            ),
+            Chunk(
+                content="chunk-two",
+                chunk_index=1,
+                source_block_indexes=(0,),
+                page_start=1,
+                page_end=1,
+                char_start=None,
+                char_end=None,
+            ),
+        ]
     chunker.split.return_value = produced_chunks
 
     if embed_side_effect is not None:

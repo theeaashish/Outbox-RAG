@@ -11,6 +11,9 @@ from app.db.base import UUIDMixin
 class BaseRepository[ModelT: UUIDMixin]:
     """Base repository class for generic database operations."""
 
+    db: Session
+    model: type[ModelT]
+
     def __init__(
         self,
         *,

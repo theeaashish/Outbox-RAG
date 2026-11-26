@@ -85,13 +85,13 @@ class _GroqLLMStream:
                     if captured_usage is None:
                         captured_usage = dict(chunk_usage)
                     else:
-                        captured_input = (
-                            chunk_usage.get("input_tokens")
-                            or captured_usage.get("input_tokens")
-                            or 0
+                        captured_input = max(
+                            int(chunk_usage.get("input_tokens") or 0),
+                            int(captured_usage.get("input_tokens") or 0),
                         )
-                        captured_output = (captured_usage.get("output_tokens") or 0) + (
-                            chunk_usage.get("output_tokens") or 0
+                        captured_output = max(
+                            int(chunk_usage.get("output_tokens") or 0),
+                            int(captured_usage.get("output_tokens") or 0),
                         )
                         captured_usage = {
                             "input_tokens": captured_input,
@@ -113,9 +113,11 @@ class _GroqLLMStream:
             elif captured_finish_reason is not None:
                 final_finish_reason = captured_finish_reason
 
-            final_usage = getattr(combined_chunk, "usage_metadata", None)
-            if not isinstance(final_usage, dict):
-                final_usage = captured_usage
+            final_usage = (
+                captured_usage
+                if isinstance(captured_usage, dict)
+                else getattr(combined_chunk, "usage_metadata", None)
+            )
 
             yield LLMStreamCompletion(
                 model=self._model_name,

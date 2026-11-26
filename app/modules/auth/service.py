@@ -9,7 +9,7 @@ from uuid import UUID
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.auth.passwords import PasswordHasherService
+from app.core.auth.passwords import DUMMY_PASSWORD_HASH, PasswordHasherService
 from app.core.auth.session import SessionTokenService
 from app.core.exceptions import ConflictException, UnauthorizedException
 from app.db.models.enums import UserStatus
@@ -93,22 +93,26 @@ class AuthService:
         if last_seen_at >= threshold:
             return
 
-        with self._session_factory() as touch_db:
-            repo = self._session_repository_factory(touch_db)
-            updated = repo.touch_if_stale(
-                session_id=session.id,
-                threshold=threshold,
-                now=now,
-            )
+        try:
+            with self._session_factory() as touch_db:
+                repo = self._session_repository_factory(touch_db)
+                updated = repo.touch_if_stale(
+                    session_id=session.id,
+                    threshold=threshold,
+                    now=now,
+                )
 
-            if not updated:
-                return
+                if not updated:
+                    touch_db.rollback()
+                    return
 
-            try:
                 touch_db.commit()
-            except Exception:
-                touch_db.rollback()
-                raise
+        except Exception:
+            logger.warning(
+                "Failed to record session activity touch",
+                extra={"session_id": str(session.id)},
+                exc_info=True,
+            )
 
     def register(
         self,
@@ -198,6 +202,10 @@ class AuthService:
         )
 
         if user is None or credential is None:
+            self._password_hasher.verify(
+                password=password,
+                password_hash=DUMMY_PASSWORD_HASH,
+            )
             raise UnauthorizedException(_AUTHENTICATION_ERROR)
 
         password_valid = self._password_hasher.verify(
@@ -210,6 +218,13 @@ class AuthService:
 
         if user.status != UserStatus.ACTIVE:
             raise UnauthorizedException(_AUTHENTICATION_ERROR)
+
+        if self._password_hasher.needs_rehash(credential.password_hash):
+            try:
+                credential.password_hash = self._password_hasher.hash(password)
+                credential.updated_at = datetime.now(UTC)
+            except Exception:
+                logger.warning("Failed to rehash password on login", exc_info=True)
 
         raw_token = self._session_token_service.generate_token()
         token_hash = self._session_token_service.hash_token(raw_token)

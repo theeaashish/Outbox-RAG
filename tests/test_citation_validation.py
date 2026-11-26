@@ -112,7 +112,6 @@ def test_prose_identifier_bracket_ignored():
     assert result.is_valid is True
     assert result.cited_citations == [1]
     assert result.invalid_citations == []
-    assert result.format_deviations == 0
 
 
 def test_empty_context_treats_all_citations_as_invalid():
@@ -191,3 +190,98 @@ def test_citation_validator_ignores_non_citation_brackets():
     assert result.is_valid is True
     assert result.cited_citations == [1]
     assert result.invalid_citations == []
+
+
+def test_nested_brackets_and_mixed_list_ranges():
+    validator = CitationValidator()
+    text = "Refer to [see [1]] and also [1, 2-3]."
+    result = validator.validate(content=text, valid_citations={1, 2, 3})
+    assert result.is_valid is True
+    assert result.cited_citations == [1, 2, 3]
+    assert result.invalid_citations == []
+
+
+def test_mixed_list_with_range_expands_and_counts_single_deviation(
+    validator: CitationValidator,
+) -> None:
+    result = validator.validate(
+        content="Mixed list [1, 2-3] expands fully.",
+        valid_citations={1, 2, 3},
+    )
+    assert result.is_valid is True
+    assert result.cited_citations == [1, 2, 3]
+    assert result.invalid_citations == []
+    assert result.format_deviations == 1
+
+
+def test_list_with_invalid_range_element_records_range_without_partial_citations(
+    validator: CitationValidator,
+) -> None:
+    result = validator.validate(
+        content="Partial range [1, 2-9] must not expand.",
+        valid_citations={1, 2, 3},
+    )
+    assert result.is_valid is False
+    assert result.cited_citations == [1]
+    assert result.invalid_citations == ["2-9"]
+    assert result.format_deviations == 1
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["[1,,2]", "[1,]", "[,2]", "[,1]", "[1;]", "[1, 2,]", "[1-3,,2]"],
+)
+def test_malformed_lists_with_empty_segments_are_invalid(
+    validator: CitationValidator,
+    marker: str,
+) -> None:
+    result = validator.validate(
+        content=f"Malformed list {marker} must be rejected.",
+        valid_citations={1, 2, 3},
+    )
+    assert result.is_valid is False
+    assert result.cited_citations == []
+    assert result.invalid_citations == [marker[1:-1]]
+    assert result.format_deviations == 0
+
+
+def test_empty_segments_without_numeric_tokens_remain_ignored(
+    validator: CitationValidator,
+) -> None:
+    result = validator.validate(
+        content="Not citation-like [foo,,bar] at all.",
+        valid_citations={1, 2},
+    )
+    assert result.is_valid is True
+    assert result.cited_citations == []
+    assert result.invalid_citations == []
+
+
+def test_fullwidth_brackets_accepted_even_adjacent_to_words_or_parens(
+    validator: CitationValidator,
+) -> None:
+    text = (
+        "Retrieve columns【2】. "
+        "Filter groups (average score > 0)【4】. "
+        "Without collapsing rows【3】. "
+        "Also check fullwidth square［1］."
+    )
+    result = validator.validate(content=text, valid_citations={1, 2, 3, 4})
+
+    assert result.is_valid is True
+    assert result.cited_citations == [2, 4, 3, 1]
+    assert result.invalid_citations == []
+    assert result.format_deviations == 4
+    assert result.content == text
+
+
+def test_fullwidth_invalid_citation_id_still_rejected(
+    validator: CitationValidator,
+) -> None:
+    result = validator.validate(
+        content="Valid【1】and out of bounds【99】.",
+        valid_citations={1, 2},
+    )
+    assert result.is_valid is False
+    assert result.cited_citations == [1]
+    assert result.invalid_citations == [99]

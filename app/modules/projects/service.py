@@ -12,7 +12,8 @@ from app.core.exceptions import (
     ResourceNotFoundException,
     ValidationException,
 )
-from app.db.models import KnowledgeBase, Project
+from app.db.models import KnowledgeBase, OutboxEvent, Project
+from app.db.models.enums import OutboxEventType
 from app.repositories.knowledge_base import KnowledgeBaseRepository
 from app.repositories.project import ProjectRepository
 
@@ -111,7 +112,9 @@ class ProjectService:
             raw_name = updates["name"]
             if not isinstance(raw_name, str):
                 raise ValidationException("Project name cannot be blank")
-            project.name = self._normalize_name(raw_name)
+            normalized_name = self._normalize_name(raw_name)
+            project.name = normalized_name
+            project.knowledge_base.name = normalized_name
         if "description" in updates:
             raw_description = updates["description"]
             if raw_description is not None and not isinstance(raw_description, str):
@@ -133,6 +136,16 @@ class ProjectService:
     def delete_project(self, *, user_id: UUID, project_id: UUID) -> None:
         project = self._get_project(user_id=user_id, project_id=project_id)
         try:
+            self._db.add(
+                OutboxEvent(
+                    event_type=OutboxEventType.PROJECT_STORAGE_CLEANUP,
+                    aggregate_type="project",
+                    aggregate_id=project.id,
+                    payload={
+                        "knowledge_base_id": str(project.knowledge_base.id),
+                    },
+                )
+            )
             self._project_repository.delete(project)
             self._db.commit()
         except Exception:

@@ -51,6 +51,7 @@ class MessageFeedbackRepository(BaseRepository[MessageFeedback]):
                 },
             )
             .returning(MessageFeedback)
+            .execution_options(populate_existing=True)
         )
 
         result = self.db.scalar(statement)

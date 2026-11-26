@@ -23,6 +23,7 @@ class OutboxEventType(StrEnum):
     """Outbox event type for asynchronous task dispatch"""
 
     DOCUMENT_PROCESS = "document.process"
+    PROJECT_STORAGE_CLEANUP = "project.storage_cleanup"
 
 
 class UserStatus(StrEnum):

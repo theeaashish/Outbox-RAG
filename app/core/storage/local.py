@@ -3,9 +3,10 @@ from __future__ import annotations
 import errno
 import logging
 import os
+import shutil
 import tempfile
 from pathlib import Path
-from typing import Final
+from typing import BinaryIO, Final
 
 from app.core.exceptions import (
     ResourceNotFoundException,
@@ -65,6 +66,7 @@ class LocalFilesystemStorage(StorageService):
         target = self._resolve_safe_path(key)
         target.parent.mkdir(parents=True, exist_ok=True)
 
+        temp_name: str | None = None
         try:
             with tempfile.NamedTemporaryFile(
                 dir=target.parent,
@@ -72,21 +74,28 @@ class LocalFilesystemStorage(StorageService):
                 prefix=f".{target.name}.",
                 suffix=".tmp",
             ) as tmp:
+                temp_name = tmp.name
                 tmp.write(content)
                 tmp.flush()
                 os.fsync(tmp.fileno())
-                temp_name = tmp.name
 
             os.replace(temp_name, target)
+            temp_name = None
         except StorageException:
+            if temp_name is not None:
+                Path(temp_name).unlink(missing_ok=True)
             raise
         except PermissionError as exc:
+            if temp_name is not None:
+                Path(temp_name).unlink(missing_ok=True)
             logger.exception(
                 "Storage save permission denied",
                 extra={"path": key, "size": len(content)},
             )
             raise StorageException("Permission denied saving file to storage") from exc
         except Exception as exc:
+            if temp_name is not None:
+                Path(temp_name).unlink(missing_ok=True)
             logger.exception(
                 "Storage save failed",
                 extra={"path": key, "size": len(content)},
@@ -98,6 +107,72 @@ class LocalFilesystemStorage(StorageService):
             raise StorageException("Failed to save file to storage") from exc
 
         logger.info("Stored file", extra={"path": key, "size": len(content)})
+
+    def download_to_file(self, key: str, destination: BinaryIO) -> None:
+        """Copy a stored file into a writable binary file without buffering it."""
+
+        target = self._resolve_safe_path(key)
+        try:
+            with target.open("rb") as source:
+                shutil.copyfileobj(source, destination)
+        except FileNotFoundError as exc:
+            raise ResourceNotFoundException("Stored object not found") from exc
+        except PermissionError as exc:
+            raise StorageException("Permission denied accessing stored file") from exc
+        except OSError as exc:
+            if _is_transient_fs_error(exc):
+                raise TransientStorageException(
+                    "Failed to read file from storage"
+                ) from exc
+            raise StorageException("Failed to read stored file") from exc
+
+    def save_file(self, key: str, source: BinaryIO) -> None:
+        """Atomically persist a readable binary file without loading it into RAM."""
+
+        target = self._resolve_safe_path(key)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temp_name: str | None = None
+
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=target.parent,
+                delete=False,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+            ) as tmp:
+                temp_name = tmp.name
+                source.seek(0)
+                shutil.copyfileobj(source, tmp)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(temp_name, target)
+            temp_name = None
+        except StorageException:
+            if temp_name is not None:
+                Path(temp_name).unlink(missing_ok=True)
+            raise
+        except PermissionError as exc:
+            if temp_name is not None:
+                Path(temp_name).unlink(missing_ok=True)
+            logger.exception(
+                "Storage save permission denied",
+                extra={"path": key},
+            )
+            raise StorageException("Permission denied saving file to storage") from exc
+        except Exception as exc:
+            if temp_name is not None:
+                Path(temp_name).unlink(missing_ok=True)
+            logger.exception(
+                "Storage save failed",
+                extra={"path": key},
+            )
+            if _is_transient_fs_error(exc):
+                raise TransientStorageException(
+                    "Failed to save file to storage"
+                ) from exc
+            raise StorageException("Failed to save file to storage") from exc
+
+        logger.info("Stored file", extra={"path": key})
 
     def delete(self, key: str) -> None:
         """Delete a stored file if present."""
@@ -122,6 +197,24 @@ class LocalFilesystemStorage(StorageService):
                     "Failed to delete file from storage"
                 ) from exc
             raise StorageException("Failed to delete file from storage") from exc
+
+    def delete_prefix(self, prefix: str) -> None:
+        """Delete a key subtree rooted beneath the configured storage directory."""
+
+        target = self._resolve_safe_path(prefix.rstrip("/"))
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.is_file():
+                target.unlink()
+        except PermissionError as exc:
+            raise StorageException("Permission denied deleting storage prefix") from exc
+        except OSError as exc:
+            if _is_transient_fs_error(exc):
+                raise TransientStorageException(
+                    "Failed to delete storage prefix"
+                ) from exc
+            raise StorageException("Failed to delete storage prefix") from exc
 
     def head(self, key: str) -> StoredObjectMetadata:
         """Return metadata for a stored local file."""

@@ -36,7 +36,7 @@ Your primary responsibility is to produce accurate, well-supported, and concise 
    If multiple retrieved sources disagree, explain the conflict neutrally instead of arbitrarily choosing one without justification.
 
 5. V1 Citation Grammar:
-   Cite supporting sources using single bracketed numbers: [1], [2].
+   Cite supporting sources using standard ASCII square brackets with single numbers: [1], [2] (never fullwidth brackets like 【1】).
    - Every factual claim derived from context must include its supporting citation.
    - Citations must refer ONLY to source numbers present in the retrieved context for the current turn.
    - Never cite previous conversation turns.

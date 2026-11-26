@@ -65,28 +65,36 @@ def publish_outbox_events() -> None:
             # Reject permanent payload errors before broker I/O.
             is_malformed = False
             validation_error = ""
-            document_id: UUID | None = None
+            task_name = ""
+            task_argument: UUID | None = None
 
             try:
                 payload = event.payload
-
-                if event.event_type != OutboxEventType.DOCUMENT_PROCESS:
-                    raise ValueError(
-                        f"Unsupported outbox event type: {event.event_type}"
-                    )
 
                 if not isinstance(payload, dict):
                     raise TypeError(
                         f"Payload is not a valid dictionary: {type(payload)}"
                     )
 
-                raw_doc_id = payload.get("document_id")
-                if not raw_doc_id:
+                if event.event_type == OutboxEventType.DOCUMENT_PROCESS:
+                    raw_id = payload.get("document_id")
+                    task_name = "document.process"
+                    missing_field = "document_id"
+                elif event.event_type == OutboxEventType.PROJECT_STORAGE_CLEANUP:
+                    raw_id = payload.get("knowledge_base_id")
+                    task_name = "storage.cleanup_knowledge_base"
+                    missing_field = "knowledge_base_id"
+                else:
                     raise ValueError(
-                        f"Missing document_id in outbox event payload: {payload}"
+                        f"Unsupported outbox event type: {event.event_type}"
                     )
 
-                document_id = UUID(str(raw_doc_id))
+                if not raw_id:
+                    raise ValueError(
+                        f"Missing {missing_field} in outbox event payload: {payload}"
+                    )
+
+                task_argument = UUID(str(raw_id))
 
             except (TypeError, ValueError, KeyError, AttributeError) as val_exc:
                 is_malformed = True
@@ -129,8 +137,8 @@ def publish_outbox_events() -> None:
             # Publish outside the database transaction.
             try:
                 celery_app.send_task(
-                    "document.process",
-                    args=[str(document_id)],
+                    task_name,
+                    args=[str(task_argument)],
                 )
             except Exception as broker_exc:
                 logger.exception(

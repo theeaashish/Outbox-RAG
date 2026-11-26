@@ -52,11 +52,14 @@ class DocumentProcessTask(Task):
         try:
             document_repo = DocumentRepository(db=db)
             document = document_repo.get_for_update(document_id=document_id)
-            if (
-                document is not None
-                and document.status != DocumentStatus.READY
-                and document.processing_token == token
+            if document is None or document.status in (
+                DocumentStatus.READY,
+                DocumentStatus.FAILED,
             ):
+                db.rollback()
+                return
+
+            if document.processing_token == token:
                 document.status = DocumentStatus.FAILED
                 document.last_error = str(exc)[:4000]
                 document.processing_started_at = None
@@ -71,8 +74,9 @@ class DocumentProcessTask(Task):
                     },
                 )
             else:
+                db.rollback()
                 logger.warning(
-                    "Celery on_failure skipped: document was READY or superseded by newer token",
+                    "Celery on_failure skipped: document superseded by newer token",
                     extra={
                         "document_id": str(document_id),
                         "task_id": task_id,

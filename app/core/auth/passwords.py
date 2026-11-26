@@ -7,6 +7,9 @@ from argon2.exceptions import HashingError, InvalidHashError, VerificationError
 from argon2.low_level import Type
 
 _MAX_PASSWORD_BYTES: Final[int] = 1024
+DUMMY_PASSWORD_HASH: Final[str] = (
+    "$argon2id$v=19$m=65536,t=3,p=4$7RwAvPMH/xFoh2BD+rXq2w$KvtTdbY6/fEazvjqjaQgXsw7FJqczrtGvGCTpjg97Fw"
+)
 
 
 class PasswordHasherService:

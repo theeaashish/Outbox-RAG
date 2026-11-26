@@ -3,7 +3,11 @@ from __future__ import annotations
 import logging
 import math
 from time import perf_counter
+from typing import TYPE_CHECKING
 from uuid import UUID
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.ai.retrieval.models import RetrievedChunk
@@ -28,7 +32,7 @@ class RetrievalService:
         self.embedding_generator = embedding_generator
         self.chunk_repository = chunk_repository
         self._knowledge_base_repository = knowledge_base_repository
-        self._db = self._knowledge_base_repository.db
+        self._db: Session | None = getattr(self._knowledge_base_repository, "db", None)
 
     def retrieve(
         self,
@@ -77,7 +81,8 @@ class RetrievalService:
             raise ResourceNotFoundException("Knowledge base not found")
 
         # End the short DB read transaction before external embedding I/O.
-        self._db.rollback()
+        if self._db is not None:
+            self._db.rollback()
 
         start_time = perf_counter()
         logger.info(

@@ -185,6 +185,14 @@ class DocumentIngestionService:
         Returns (True, token) when the document was claimed for processing.
         """
 
+        if document.status == DocumentStatus.UPLOADING:
+            logger.info(
+                "Document still uploading; skipping ingestion claim",
+                extra={"document_id": str(document.id)},
+            )
+            self._db.rollback()
+            return False, None
+
         if document.status == DocumentStatus.READY:
             chunk_count = self._chunk_repository.count_by_document_id(
                 document_id=document.id
@@ -197,6 +205,7 @@ class DocumentIngestionService:
                         "chunk_count": chunk_count,
                     },
                 )
+                self._db.rollback()
                 return False, None
 
         now = datetime.now(UTC)
@@ -215,6 +224,7 @@ class DocumentIngestionService:
                     "Document already processing",
                     extra={"document_id": str(document.id)},
                 )
+                self._db.rollback()
                 return False, None
 
             logger.warning(
@@ -333,6 +343,7 @@ class DocumentIngestionService:
 
             claimed, token = self._claim_document(document=document)
             if not claimed or token is None:
+                self._db.rollback()
                 return None
 
             if on_token_claimed is not None:

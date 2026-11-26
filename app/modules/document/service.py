@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import logging
+import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError
@@ -67,7 +69,11 @@ class DocumentService:
         return knowledge_base
 
     def _ensure_document_is_unique(
-        self, *, knowledge_base_id: UUID, sha256_hash: str
+        self,
+        *,
+        knowledge_base_id: UUID,
+        sha256_hash: str,
+        exclude_document_id: UUID | None = None,
     ) -> None:
         """Ensure document is unique within the knowledge base."""
 
@@ -76,7 +82,10 @@ class DocumentService:
             sha256_hash=sha256_hash,
         )
 
-        if existing_document is not None:
+        if (
+            existing_document is not None
+            and existing_document.id != exclude_document_id
+        ):
             raise ConflictException("Document with same content already exists")
 
     def _build_storage_path(
@@ -237,34 +246,36 @@ class DocumentService:
         self,
         *,
         storage_path: str,
-        content: bytes,
+        content_file: BinaryIO,
+        content_size: int,
         expected_hash: str,
     ) -> None:
-        """Write verified bytes to the content-addressed final key.
+        """Stream a verified file to the content-addressed final key.
 
         Reuses an existing object only if both its size and content hash match
         the verified incoming payload. If an existing object is missing or its
-        integrity cannot be confirmed, writes the verified in-memory bytes.
+        integrity cannot be confirmed, writes the verified temporary file.
         """
 
         try:
             existing = self._storage.head(storage_path)
         except ResourceNotFoundException:
-            self._storage.save(storage_path, content)
+            self._storage.save_file(storage_path, content_file)
             return
 
-        if existing.size == len(content):
+        if existing.size == content_size:
             try:
-                existing_bytes = self._storage.read(storage_path)
-                if self._hasher.hash(existing_bytes) == expected_hash:
-                    return
+                with tempfile.TemporaryFile() as existing_file:
+                    self._storage.download_to_file(storage_path, existing_file)
+                    if self._hasher.hash_file(existing_file) == expected_hash:
+                        return
             except (ResourceNotFoundException, StorageException):
                 logger.warning(
-                    "Could not verify existing storage object hash; overwriting with verified bytes",
+                    "Could not verify existing storage object hash; overwriting with verified file",
                     extra={"storage_path": storage_path},
                 )
 
-        self._storage.save(storage_path, content)
+        self._storage.save_file(storage_path, content_file)
 
     def initiate_upload(
         self,
@@ -483,14 +494,15 @@ class DocumentService:
             DocumentStatus.READY,
         )
 
-    def _read_staged_content(
+    def _download_staged_content(
         self,
         *,
         staging_key: str,
         filename: str,
         declared_size: int,
-    ) -> bytes:
-        """Verify and read the staged object, then validate its content.
+        destination: BinaryIO,
+    ) -> int:
+        """Verify and stream the staged object into a temporary file.
 
         Runs with no database transaction open. Validation failures remove the
         staging object; the row stays UPLOADING because the schema forbids a
@@ -522,11 +534,12 @@ class DocumentService:
             )
 
         try:
-            content = self._storage.read(staging_key)
+            self._storage.download_to_file(staging_key, destination)
         except ResourceNotFoundException as exc:
             raise ValidationException("Uploaded file not found in storage") from exc
 
-        if len(content) != metadata.size:
+        downloaded_size = destination.tell()
+        if downloaded_size != metadata.size:
             self._cleanup_staging(staging_key=staging_key)
             raise ValidationException(
                 "Stored object size changed while reading the upload"
@@ -535,13 +548,33 @@ class DocumentService:
         try:
             self._validator.validate_metadata(
                 filename=filename,
-                size=len(content),
+                size=downloaded_size,
             )
         except ValidationException:
             self._cleanup_staging(staging_key=staging_key)
             raise
 
-        return content
+        destination.seek(0)
+        return downloaded_size
+
+    def _get_concurrently_finalized_document(
+        self,
+        *,
+        document_id: UUID,
+        knowledge_base_id: UUID,
+    ) -> Document | None:
+        """Return a row finalized while another request was reading staging."""
+
+        self._end_read_transaction()
+        document = self._document_repository.get_for_update(document_id=document_id)
+        if (
+            document is None
+            or document.knowledge_base_id != knowledge_base_id
+            or not self._is_finalized(document.status)
+        ):
+            self._db.rollback()
+            return None
+        return self._detach_and_rollback(document)
 
     def complete_upload(
         self,
@@ -611,47 +644,61 @@ class DocumentService:
             self._db.rollback()
             raise
 
-        content = self._read_staged_content(
-            staging_key=staging_key,
-            filename=filename,
-            declared_size=declared_size,
-        )
+        with tempfile.TemporaryFile() as content_file:
+            try:
+                content_size = self._download_staged_content(
+                    staging_key=staging_key,
+                    filename=filename,
+                    declared_size=declared_size,
+                    destination=content_file,
+                )
+            except ValidationException as exc:
+                if isinstance(exc.__cause__, ResourceNotFoundException):
+                    finalized = self._get_concurrently_finalized_document(
+                        document_id=document_id,
+                        knowledge_base_id=kb_id,
+                    )
+                    if finalized is not None:
+                        return finalized
+                raise
 
-        file_hash = self._hasher.hash(content)
-        final_storage_path = self._build_storage_path(
-            knowledge_base_id=kb_id,
-            sha256_hash=file_hash,
-            filename=filename,
-        )
-
-        # Advisory duplicate check. The unique constraint is the final authority.
-        try:
-            self._ensure_document_is_unique(
+            file_hash = self._hasher.hash_file(content_file)
+            final_storage_path = self._build_storage_path(
                 knowledge_base_id=kb_id,
                 sha256_hash=file_hash,
+                filename=filename,
             )
-        except ConflictException:
+
+            # Advisory duplicate check. The unique constraint is the final authority.
+            try:
+                self._ensure_document_is_unique(
+                    knowledge_base_id=kb_id,
+                    sha256_hash=file_hash,
+                    exclude_document_id=document_id,
+                )
+            except ConflictException:
+                self._end_read_transaction()
+                self._cleanup_staging(staging_key=staging_key)
+                self._discard_uploading_document(document_id=document_id)
+                raise
+
             self._end_read_transaction()
-            self._cleanup_staging(staging_key=staging_key)
-            self._discard_uploading_document(document_id=document_id)
-            raise
 
-        self._end_read_transaction()
+            self._persist_final_object(
+                storage_path=final_storage_path,
+                content_file=content_file,
+                content_size=content_size,
+                expected_hash=file_hash,
+            )
 
-        self._persist_final_object(
-            storage_path=final_storage_path,
-            content=content,
-            expected_hash=file_hash,
-        )
-
-        finalized = self._finalize_upload(
-            document_id=document_id,
-            knowledge_base_id=kb_id,
-            staging_key=staging_key,
-            storage_path=final_storage_path,
-            sha256_hash=file_hash,
-            file_size=len(content),
-        )
+            finalized = self._finalize_upload(
+                document_id=document_id,
+                knowledge_base_id=kb_id,
+                staging_key=staging_key,
+                storage_path=final_storage_path,
+                sha256_hash=file_hash,
+                file_size=content_size,
+            )
 
         # The staged object is never the processing source, so removing it is
         # safe regardless of which request won finalization.
@@ -663,7 +710,7 @@ class DocumentService:
                 "user_id": str(user_id),
                 "kb_id": str(kb_id),
                 "document_id": str(finalized.id),
-                "size": len(content),
+                "size": finalized.file_size,
             },
         )
 

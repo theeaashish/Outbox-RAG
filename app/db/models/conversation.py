@@ -53,6 +53,7 @@ class Conversation(UUIDMixin, TimestampMixin, Base):
     messages: Mapped[list[Message]] = relationship(
         back_populates="conversation",
         cascade="all, delete-orphan",
+        passive_deletes=True,
         lazy="select",
         order_by="Message.created_at",
     )

@@ -55,7 +55,59 @@ class DocumentAwareChunker(DocumentChunker):
         current_len = 0
         chunk_index = 0
 
-        def flush_accumulated() -> None:
+        def trailing_overlap_blocks(
+            blocks: list[Block],
+            *,
+            max_characters: int,
+        ) -> list[Block]:
+            """Return trailing block fragments bounded by the overlap budget."""
+
+            if max_characters <= 0:
+                return []
+
+            remaining = max_characters
+            reversed_overlap: list[Block] = []
+            for block in reversed(blocks):
+                if reversed_overlap:
+                    if remaining <= 2:
+                        break
+                    remaining -= 2  # The separator inserted between blocks.
+
+                take = min(len(block.text), remaining)
+                if take <= 0:
+                    break
+                fragment = block.text[-take:]
+                if take < len(block.text):
+                    # Partial suffix: snap forward to the next word boundary so
+                    # the overlap never starts mid-word when a boundary exists.
+                    preceding_char = block.text[-take - 1]
+                    if not preceding_char.isspace() and not fragment[0].isspace():
+                        boundary = next(
+                            (i for i, char in enumerate(fragment) if char.isspace()),
+                            None,
+                        )
+                        # No boundary means one long token (e.g. a URL); drop
+                        # the partial fragment rather than emit a mid-word slice.
+                        fragment = (
+                            "" if boundary is None else fragment[boundary:].lstrip()
+                        )
+                if not fragment.strip():
+                    break
+                reversed_overlap.append(
+                    Block(
+                        type=block.type,
+                        text=fragment,
+                        page_number=block.page_number,
+                        block_index=block.block_index,
+                    )
+                )
+                remaining -= take
+                if remaining <= 0:
+                    break
+
+            return list(reversed(reversed_overlap))
+
+        def flush_accumulated(*, overlap_budget: int = 0) -> None:
             nonlocal accumulated_blocks, current_len, chunk_index
             if not accumulated_blocks:
                 return
@@ -85,8 +137,17 @@ class DocumentAwareChunker(DocumentChunker):
                 )
             )
             chunk_index += 1
-            accumulated_blocks = []
-            current_len = 0
+            if overlap_budget > 0:
+                accumulated_blocks = trailing_overlap_blocks(
+                    accumulated_blocks,
+                    max_characters=overlap_budget,
+                )
+                current_len = len(
+                    "\n\n".join(block.text for block in accumulated_blocks)
+                )
+            else:
+                accumulated_blocks = []
+                current_len = 0
 
         for block in document.blocks:
             text = block.text
@@ -135,10 +196,20 @@ class DocumentAwareChunker(DocumentChunker):
                 accumulated_blocks.append(block)
                 current_len = projected_len
             else:
-                # Next block exceeds target, flush and start new chunk
-                flush_accumulated()
+                # Emit the current chunk, then retain as much trailing content
+                # as can coexist with the next complete block, bounded by both
+                # the configured overlap and the space left for that block.
+                overlap_budget = min(
+                    self._chunk_overlap,
+                    max(0, self._chunk_size - block_len - 2),
+                )
+                flush_accumulated(overlap_budget=overlap_budget)
                 accumulated_blocks.append(block)
-                current_len = block_len
+                current_len = (
+                    current_len + 2 + block_len
+                    if len(accumulated_blocks) > 1
+                    else block_len
+                )
 
         # Flush any remaining accumulated blocks
         flush_accumulated()

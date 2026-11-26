@@ -22,6 +22,7 @@ celery_app.conf.update(
         "app.worker.tasks.document_tasks",
         "app.worker.tasks.outbox_tasks",
         "app.worker.tasks.session_tasks",
+        "app.worker.tasks.storage_tasks",
     ),
     task_queues=(
         Queue(QueueNames.DOCUMENTS),
@@ -32,6 +33,7 @@ celery_app.conf.update(
         "outbox.publish": {"queue": QueueNames.MAINTENANCE},
         "session.cleanup": {"queue": QueueNames.MAINTENANCE},
         "document.cleanup_stale_uploads": {"queue": QueueNames.MAINTENANCE},
+        "storage.cleanup_knowledge_base": {"queue": QueueNames.MAINTENANCE},
     },
     beat_schedule={
         "publish-outbox-events": {

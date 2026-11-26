@@ -80,6 +80,7 @@ class Document(UUIDMixin, TimestampMixin, Base):
     chunks: Mapped[list[DocumentChunk]] = relationship(
         back_populates="document",
         cascade="all, delete-orphan",
+        passive_deletes=True,
         lazy="select",
     )
 

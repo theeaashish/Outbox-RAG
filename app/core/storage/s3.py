@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import NoReturn
+from typing import BinaryIO, Final, NoReturn
 
 import boto3
 from botocore.client import BaseClient
@@ -26,6 +26,17 @@ from app.core.storage.base import StorageService, StoredObjectMetadata
 from app.core.storage.presigned import PresignedUrl, PresignedUrlService
 
 logger = logging.getLogger(__name__)
+
+_TRANSIENT_DELETE_ERROR_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "SlowDown",
+        "RequestTimeout",
+        "InternalError",
+        "ServiceUnavailable",
+        "Throttling",
+        "ThrottlingException",
+    }
+)
 
 
 class S3ObjectStorage(StorageService, PresignedUrlService):
@@ -327,6 +338,66 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
                         },
                     )
 
+    def download_to_file(self, key: str, destination: BinaryIO) -> None:
+        """Stream an object into a file without materializing it as one bytes value."""
+
+        body = None
+        try:
+            response = self._client.get_object(
+                Bucket=self._bucket_name,
+                Key=key,
+            )
+            body = response["Body"]
+            while chunk := body.read(1024 * 1024):
+                destination.write(chunk)
+        except ClientError as exc:
+            self._raise_for_client_error(
+                operation="get_object",
+                key=key,
+                exc=exc,
+                transient_message="Temporary storage failure while reading object",
+                failure_message="Failed to read stored object",
+            )
+        except (
+            ConnectTimeoutError,
+            ConnectionClosedError,
+            EndpointConnectionError,
+            ReadTimeoutError,
+            IncompleteReadError,
+            ResponseStreamingError,
+        ) as exc:
+            self._raise_for_transient_error(
+                operation="get_object",
+                key=key,
+                exc=exc,
+                message="Temporary storage failure while reading object",
+            )
+        except BotoCoreError as exc:
+            self._raise_for_boto_core_error(
+                operation="get_object",
+                key=key,
+                exc=exc,
+                message="Failed to read stored object",
+            )
+        finally:
+            if body is not None:
+                try:
+                    body.close()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        (
+                            "S3 GetObject: failed to close response body "
+                            "key=%s error_type=%s"
+                        ),
+                        key,
+                        type(exc).__name__,
+                        extra={
+                            "operation": "get_object",
+                            "key": key,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+
     def save(self, key: str, content: bytes) -> None:
         """Persist content at the given storage key."""
 
@@ -359,6 +430,44 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
                 message="Temporary storage failure while saving object",
             )
 
+        except BotoCoreError as exc:
+            self._raise_for_boto_core_error(
+                operation="put_object",
+                key=key,
+                exc=exc,
+                message="Failed to save stored object",
+            )
+
+    def save_file(self, key: str, source: BinaryIO) -> None:
+        """Stream a seekable file to object storage."""
+
+        source.seek(0)
+        try:
+            self._client.put_object(
+                Bucket=self._bucket_name,
+                Key=key,
+                Body=source,
+            )
+        except ClientError as exc:
+            self._raise_for_client_error(
+                operation="put_object",
+                key=key,
+                exc=exc,
+                transient_message="Temporary storage failure while saving object",
+                failure_message="Failed to save stored object",
+            )
+        except (
+            ConnectTimeoutError,
+            ConnectionClosedError,
+            EndpointConnectionError,
+            ReadTimeoutError,
+        ) as exc:
+            self._raise_for_transient_error(
+                operation="put_object",
+                key=key,
+                exc=exc,
+                message="Temporary storage failure while saving object",
+            )
         except BotoCoreError as exc:
             self._raise_for_boto_core_error(
                 operation="put_object",
@@ -404,6 +513,86 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
                 key=key,
                 exc=exc,
                 message="Failed to delete stored object",
+            )
+
+    def delete_prefix(self, prefix: str) -> None:
+        """Delete every object below a prefix in bounded S3 batches."""
+
+        if not prefix.strip() or prefix.startswith("/") or ".." in prefix.split("/"):
+            raise StorageException("Invalid storage prefix")
+
+        try:
+            paginator = self._client.get_paginator("list_objects_v2")
+            for page in paginator.paginate(Bucket=self._bucket_name, Prefix=prefix):
+                objects = [
+                    {"Key": item["Key"]}
+                    for item in page.get("Contents", [])
+                    if item.get("Key")
+                ]
+                if objects:
+                    response = self._client.delete_objects(
+                        Bucket=self._bucket_name,
+                        Delete={"Objects": objects, "Quiet": True},
+                    )
+                    # DeleteObjects reports per-key failures in the response
+                    # body with HTTP 200; surfacing them is the only way to
+                    # avoid silently orphaning objects.
+                    errors = response.get("Errors") or []
+                    if errors:
+                        error_codes = [error.get("Code") for error in errors]
+                        sample_keys = [error.get("Key") for error in errors[:5]]
+                        logger.error(
+                            (
+                                "S3 delete_prefix: batch deletion reported failures "
+                                "prefix=%s error_count=%s error_codes=%s "
+                                "sample_keys=%s"
+                            ),
+                            prefix,
+                            len(errors),
+                            error_codes[:5],
+                            sample_keys,
+                            extra={
+                                "operation": "delete_prefix",
+                                "key": prefix,
+                                "error_count": len(errors),
+                                "error_codes": error_codes[:5],
+                                "sample_keys": sample_keys,
+                            },
+                        )
+                        if any(
+                            code in _TRANSIENT_DELETE_ERROR_CODES
+                            for code in error_codes
+                        ):
+                            raise TransientStorageException(
+                                "Temporary storage failure while deleting prefix"
+                            )
+                        raise StorageException("Failed to delete storage prefix")
+        except ClientError as exc:
+            self._raise_for_client_error(
+                operation="delete_prefix",
+                key=prefix,
+                exc=exc,
+                transient_message="Temporary storage failure while deleting prefix",
+                failure_message="Failed to delete storage prefix",
+            )
+        except (
+            ConnectTimeoutError,
+            ConnectionClosedError,
+            EndpointConnectionError,
+            ReadTimeoutError,
+        ) as exc:
+            self._raise_for_transient_error(
+                operation="delete_prefix",
+                key=prefix,
+                exc=exc,
+                message="Temporary storage failure while deleting prefix",
+            )
+        except BotoCoreError as exc:
+            self._raise_for_boto_core_error(
+                operation="delete_prefix",
+                key=prefix,
+                exc=exc,
+                message="Failed to delete storage prefix",
             )
 
     def create_upload_url(
