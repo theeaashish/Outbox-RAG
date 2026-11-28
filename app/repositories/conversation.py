@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.pagination import CursorPage, CursorPosition
@@ -201,3 +201,28 @@ class ConversationRepository(BaseRepository[Conversation]):
             has_previous_page=after is not None if descending else has_more,
             snapshot_timestamp=snapshot_timestamp,
         )
+
+    def set_title_if_empty(
+        self,
+        *,
+        user_id: UUID,
+        conversation_id: UUID,
+        title: str,
+    ) -> str | None:
+        """Atomically persist conversation title only when it is currently NULL."""
+
+        statement = (
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+                Conversation.title.is_(None),
+            )
+            .values(
+                title=title,
+                updated_at=func.now(),
+            )
+            .returning(Conversation.title)
+        )
+
+        return self.db.scalar(statement)

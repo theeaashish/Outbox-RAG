@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import ForeignKey, ForeignKeyConstraint, Index, text
+from sqlalchemy import ForeignKey, ForeignKeyConstraint, Index, String, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin, UUIDMixin
@@ -31,6 +31,11 @@ class Conversation(UUIDMixin, TimestampMixin, Base):
 
     knowledge_base_id: Mapped[UUID] = mapped_column(
         nullable=False,
+    )
+
+    title: Mapped[str | None] = mapped_column(
+        String(120),
+        nullable=True,
     )
 
     user: Mapped[User] = relationship(

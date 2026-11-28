@@ -10,9 +10,11 @@ from app.core.ai.llm.registry import LLMProviderRegistry
 from app.core.ai.prompting.base import PromptBuilder
 from app.core.ai.prompting.conversational import ConversationalPromptBuilder
 from app.core.ai.routing.router import QueryRouter
+from app.core.ai.title_generator import ConversationTitleGenerator
 from app.core.config import settings
 from app.dependencies.core import (
     get_context_assembler,
+    get_conversation_title_generator,
     get_conversational_prompt_builder,
     get_llm_provider,
     get_llm_provider_registry,
@@ -70,6 +72,11 @@ LLMProviderRegistryDep = Annotated[
     Depends(get_llm_provider_registry),
 ]
 
+ConversationTitleGeneratorDep = Annotated[
+    ConversationTitleGenerator,
+    Depends(get_conversation_title_generator),
+]
+
 
 def get_chat_service(
     db: DBSession,
@@ -82,6 +89,7 @@ def get_chat_service(
     query_router: QueryRouterDep,
     llm_provider: LLMProviderDep,
     llm_registry: LLMProviderRegistryDep,
+    title_generator: ConversationTitleGeneratorDep,
 ) -> ChatService:
     """Return a configured ChatService."""
 
@@ -101,6 +109,7 @@ def get_chat_service(
         similarity_threshold=settings.similarity_threshold,
         stream_max_buffered_characters=settings.chat_stream_max_buffered_characters,
         citation_validation_strict=settings.citation_validation_strict,
+        title_generator=title_generator,
     )
 
 

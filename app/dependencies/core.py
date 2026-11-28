@@ -10,11 +10,12 @@ from app.core.ai.embeddings.gemini import GeminiEmbeddingGenerator
 from app.core.ai.llm.base import LLMProvider
 from app.core.ai.llm.gemini import GeminiLLMProvider
 from app.core.ai.llm.groq import GroqLLMProvider
-from app.core.ai.llm.registry import LLMProviderRegistry
+from app.core.ai.llm.registry import LLMProviderRegistry, is_gemini_default_model
 from app.core.ai.prompting.base import PromptBuilder
 from app.core.ai.prompting.conversational import ConversationalPromptBuilder
 from app.core.ai.prompting.rag import RAGPromptBuilder
 from app.core.ai.routing.router import QueryRouter
+from app.core.ai.title_generator import ConversationTitleGenerator
 from app.core.auth.passwords import PasswordHasherService
 from app.core.auth.session import SessionTokenService
 from app.core.config import StorageBackend, settings
@@ -136,6 +137,28 @@ def get_llm_provider_registry() -> LLMProviderRegistry:
 def get_llm_provider() -> LLMProvider:
     """Return the application's default chat language model provider."""
     return get_llm_provider_registry().default_provider
+
+
+@lru_cache
+def get_conversation_title_generator() -> ConversationTitleGenerator:
+    """Return the application's dedicated conversation title generator."""
+    provider: LLMProvider = (
+        GeminiLLMProvider(
+            temperature=0.2,
+            max_output_tokens=settings.conversation_title_max_output_tokens,
+            timeout=settings.conversation_title_timeout_seconds,
+        )
+        if is_gemini_default_model()
+        else GroqLLMProvider(
+            temperature=0.2,
+            max_output_tokens=settings.conversation_title_max_output_tokens,
+            timeout=settings.conversation_title_timeout_seconds,
+        )
+    )
+    return ConversationTitleGenerator(
+        llm_provider=provider,
+        max_length=settings.conversation_title_max_length,
+    )
 
 
 @lru_cache

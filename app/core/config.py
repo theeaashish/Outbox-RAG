@@ -137,6 +137,11 @@ class Settings(BaseSettings):
     chat_context_max_characters: int = Field(default=16_000, ge=500)
     citation_validation_strict: bool = Field(default=False)
 
+    conversation_title_enabled: bool = Field(default=True)
+    conversation_title_max_length: int = Field(default=50, ge=20, le=120)
+    conversation_title_timeout_seconds: float = Field(default=5.0, ge=0.5, le=15.0)
+    conversation_title_max_output_tokens: int = Field(default=256, ge=16, le=512)
+
     chat_stream_first_token_timeout_seconds: int = Field(default=20, ge=1)
 
     chat_stream_idle_timeout_seconds: int = Field(default=30, ge=1)

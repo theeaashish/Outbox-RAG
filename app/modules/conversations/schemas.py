@@ -57,6 +57,7 @@ class ConversationResponse(BaseModel):
 
     id: UUID
     knowledge_base_id: UUID
+    title: str | None = None
     created_at: datetime
     updated_at: datetime
 

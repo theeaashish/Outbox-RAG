@@ -76,6 +76,11 @@ class ChatStreamMetadataResponse(BaseModel):
     source_count: int
 
 
+class ChatStreamConversationTitleResponse(BaseModel):
+    conversation_id: UUID
+    title: str
+
+
 class ChatStreamTokenResponse(BaseModel):
     delta: str
 

@@ -9,6 +9,7 @@ from app.modules.chat.schemas import (
     ChatResponse,
     ChatSourceResponse,
     ChatStreamCompleteResponse,
+    ChatStreamConversationTitleResponse,
     ChatStreamErrorResponse,
     ChatStreamMetadataResponse,
     ChatStreamTokenResponse,
@@ -16,6 +17,7 @@ from app.modules.chat.schemas import (
 from app.modules.chat.service import (
     ChatStreamCitations,
     ChatStreamComplete,
+    ChatStreamConversationTitle,
     ChatStreamEvent,
     ChatStreamEventType,
     ChatStreamMetadata,
@@ -81,6 +83,17 @@ def to_sse_event(event: ChatStreamEvent) -> dict[str, str]:
         return {
             "event": event.type.value,
             "data": json.dumps(token_payload.model_dump(mode="json")),
+        }
+
+    if event.type == ChatStreamEventType.CONVERSATION_TITLE:
+        assert isinstance(event.payload, ChatStreamConversationTitle)
+        title_payload = ChatStreamConversationTitleResponse(
+            conversation_id=event.payload.conversation_id,
+            title=event.payload.title,
+        )
+        return {
+            "event": event.type.value,
+            "data": json.dumps(title_payload.model_dump(mode="json")),
         }
 
     if event.type == ChatStreamEventType.COMPLETE:

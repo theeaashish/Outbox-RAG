@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
 from time import perf_counter
@@ -26,6 +27,7 @@ from app.core.ai.prompting.base import PromptBuilder
 from app.core.ai.prompting.conversational import ConversationalPromptBuilder
 from app.core.ai.routing.models import ConversationMode, QueryRoutingDecision
 from app.core.ai.routing.router import QueryRouter
+from app.core.ai.title_generator import ConversationTitleGenerator, fallback_title
 from app.core.config import settings
 from app.core.exceptions import (
     AIServiceException,
@@ -49,6 +51,11 @@ from app.repositories.message import MessageRepository
 from app.repositories.message_source import MessageSourceRepository
 
 logger = logging.getLogger(__name__)
+
+_TITLE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=4,
+    thread_name_prefix="chat-title",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +81,7 @@ class PreparedChatTurn:
     routing: QueryRoutingDecision
     assistant_message_id: UUID
     llm_provider: LLMProvider | None = None
+    should_generate_title: bool = False
 
 
 from enum import StrEnum
@@ -104,15 +112,26 @@ class ChatStreamComplete:
     usage: LLMUsage | None
 
 
+@dataclass(frozen=True, slots=True)
+class ChatStreamConversationTitle:
+    conversation_id: UUID
+    title: str
+
+
 class ChatStreamEventType(StrEnum):
     METADATA = "metadata"
     CITATIONS = "citations"
     TOKEN = "token"
+    CONVERSATION_TITLE = "conversation.title"
     COMPLETE = "complete"
 
 
 type ChatStreamPayload = (
-    ChatStreamMetadata | ChatStreamCitations | ChatStreamToken | ChatStreamComplete
+    ChatStreamMetadata
+    | ChatStreamCitations
+    | ChatStreamToken
+    | ChatStreamConversationTitle
+    | ChatStreamComplete
 )
 
 
@@ -198,6 +217,9 @@ class ChatService:
         citation_validator: CitationValidator | None = None,
         citation_validation_strict: bool | None = None,
         llm_provider_factory: Callable[[str | None], LLMProvider] | None = None,
+        title_generator: ConversationTitleGenerator | None = None,
+        title_generation_enabled: bool | None = None,
+        title_generation_timeout_seconds: float | None = None,
     ) -> None:
         self._db = db
         self._conversation_repository = conversation_repository
@@ -218,6 +240,117 @@ class ChatService:
             citation_validation_strict
             if citation_validation_strict is not None
             else settings.citation_validation_strict
+        )
+        self._title_generator = title_generator
+        self._title_generation_enabled = (
+            settings.conversation_title_enabled
+            if title_generation_enabled is None
+            else title_generation_enabled
+        )
+        self._title_generation_timeout_seconds = (
+            settings.conversation_title_timeout_seconds
+            if title_generation_timeout_seconds is None
+            else title_generation_timeout_seconds
+        )
+
+    def _start_title_generation(
+        self,
+        *,
+        prepared: PreparedChatTurn,
+    ) -> tuple[Future[str], float] | None:
+        """Launch non-blocking background title generation for untitled turns."""
+
+        if not prepared.should_generate_title or self._title_generator is None:
+            return None
+
+        deadline = perf_counter() + self._title_generation_timeout_seconds
+        try:
+            future = _TITLE_EXECUTOR.submit(
+                self._title_generator.generate,
+                user_content=prepared.user_content,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to schedule conversation title generation",
+                extra={"conversation_id": str(prepared.conversation_id)},
+                exc_info=True,
+            )
+            return None
+        return future, deadline
+
+    def _persist_conversation_title(
+        self,
+        *,
+        user_id: UUID,
+        conversation_id: UUID,
+        title: str,
+    ) -> str | None:
+        """Persist generated title in an isolated transaction when still empty."""
+
+        try:
+            with managed_session() as db:
+                repo = ConversationRepository(db=db)
+                persisted = repo.set_title_if_empty(
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    title=title,
+                )
+                if persisted is not None:
+                    db.commit()
+                else:
+                    db.rollback()
+                return persisted
+        except Exception:
+            logger.warning(
+                "Failed to persist generated conversation title",
+                extra={"conversation_id": str(conversation_id)},
+                exc_info=True,
+            )
+            return None
+
+    def _try_collect_and_persist_title(
+        self,
+        *,
+        future: Future[str],
+        user_id: UUID,
+        conversation_id: UUID,
+        user_content: str,
+        timeout_seconds: float,
+        use_fallback: bool,
+    ) -> str | None:
+        """Collect a finished or bounded title future and persist it atomically."""
+
+        generated: str | None = None
+        if timeout_seconds > 0.0 or future.done():
+            try:
+                generated = future.result(timeout=max(0.0, timeout_seconds))
+            except TimeoutError:
+                logger.warning(
+                    "Conversation title generation timed out",
+                    extra={"conversation_id": str(conversation_id)},
+                )
+            except Exception:
+                logger.warning(
+                    "Conversation title generation worker failed",
+                    extra={"conversation_id": str(conversation_id)},
+                    exc_info=True,
+                )
+
+        normalized = generated.strip() if generated else ""
+        if not normalized:
+            if not use_fallback:
+                return None
+            max_length = (
+                self._title_generator.max_length
+                if self._title_generator is not None
+                else settings.conversation_title_max_length
+            )
+            normalized = fallback_title(user_content, max_length=max_length)
+
+        return self._persist_conversation_title(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            title=normalized,
         )
 
     def _get_provider(self, model: str | None = None) -> LLMProvider:
@@ -326,6 +459,12 @@ class ChatService:
             self._db.rollback()
             raise
 
+        should_generate_title = (
+            self._title_generation_enabled
+            and self._title_generator is not None
+            and conversation.title is None
+        )
+
         self._db.rollback()
         logger.info(
             "Chat turn prepared",
@@ -353,6 +492,7 @@ class ChatService:
             routing=routing,
             assistant_message_id=uuid4(),
             llm_provider=provider,
+            should_generate_title=should_generate_title,
         )
 
     def _persist_user_message(
@@ -514,49 +654,64 @@ class ChatService:
             content=content,
             model=model,
         )
-        provider = prepared.llm_provider or self._llm_provider
-        llm_response = provider.generate(prepared.prompt)
-        assistant_content = self._normalize_assistant_content(
-            content=llm_response.content
-        )
-
-        if prepared.context is not None:
-            valid_citations = {chunk.citation for chunk in prepared.context.chunks}
-            validation = self._citation_validator.validate(
-                content=assistant_content,
-                valid_citations=valid_citations,
+        title_task = self._start_title_generation(prepared=prepared)
+        try:
+            provider = prepared.llm_provider or self._llm_provider
+            llm_response = provider.generate(prepared.prompt)
+            assistant_content = self._normalize_assistant_content(
+                content=llm_response.content
             )
-            if not validation.is_valid:
-                logger.warning(
-                    "Citation validation failed: LLM generated invalid citation IDs or malformed markers",
-                    extra={
-                        "conversation_id": str(prepared.conversation_id),
-                        "invalid_citations": validation.invalid_citations,
-                        "valid_citations": list(valid_citations),
-                    },
-                )
-                if self._citation_validation_strict:
-                    raise CitationValidationException(
-                        "Assistant response failed citation validation",
-                        invalid_citations=validation.invalid_citations,
-                    )
-            cited_citations = set(validation.cited_citations)
-        else:
-            cited_citations = set()
 
-        assistant_message = self._finalize_assistant_turn(
-            user_id=prepared.user_id,
-            conversation_id=prepared.conversation_id,
-            assistant_content=assistant_content,
-            message_id=prepared.assistant_message_id,
-            context=prepared.context,
-            cited_citations=cited_citations,
-        )
-        return ChatTurnResult(
-            assistant_message=assistant_message,
-            context=prepared.context,
-            routing=prepared.routing,
-        )
+            if prepared.context is not None:
+                valid_citations = {chunk.citation for chunk in prepared.context.chunks}
+                validation = self._citation_validator.validate(
+                    content=assistant_content,
+                    valid_citations=valid_citations,
+                )
+                if not validation.is_valid:
+                    logger.warning(
+                        "Citation validation failed: LLM generated invalid citation IDs or malformed markers",
+                        extra={
+                            "conversation_id": str(prepared.conversation_id),
+                            "invalid_citations": validation.invalid_citations,
+                            "valid_citations": list(valid_citations),
+                        },
+                    )
+                    if self._citation_validation_strict:
+                        raise CitationValidationException(
+                            "Assistant response failed citation validation",
+                            invalid_citations=validation.invalid_citations,
+                        )
+                cited_citations = set(validation.cited_citations)
+            else:
+                cited_citations = set()
+
+            assistant_message = self._finalize_assistant_turn(
+                user_id=prepared.user_id,
+                conversation_id=prepared.conversation_id,
+                assistant_content=assistant_content,
+                message_id=prepared.assistant_message_id,
+                context=prepared.context,
+                cited_citations=cited_citations,
+            )
+            if title_task is not None:
+                remaining = max(0.0, title_task[1] - perf_counter())
+                self._try_collect_and_persist_title(
+                    future=title_task[0],
+                    user_id=prepared.user_id,
+                    conversation_id=prepared.conversation_id,
+                    user_content=prepared.user_content,
+                    timeout_seconds=remaining,
+                    use_fallback=True,
+                )
+            return ChatTurnResult(
+                assistant_message=assistant_message,
+                context=prepared.context,
+                routing=prepared.routing,
+            )
+        finally:
+            if title_task is not None:
+                title_task[0].cancel()
 
     def stream_prepared_turn(
         self,
@@ -575,6 +730,8 @@ class ChatService:
             generation_started_at = perf_counter()
             first_token_at: float | None = None
             provider_stream: LLMStream | None = None
+            title_task: tuple[Future[str], float] | None = None
+            title_resolved = False
             try:
                 if not lifecycle.accepts_provider_output():
                     return
@@ -600,6 +757,7 @@ class ChatService:
                 if not lifecycle.accepts_provider_output():
                     return
 
+                title_task = self._start_title_generation(prepared=prepared)
                 provider = prepared.llm_provider or self._llm_provider
                 provider_stream = provider.stream(prepared.prompt)
                 lifecycle.register_provider_stream(provider_stream)
@@ -650,6 +808,28 @@ class ChatService:
                             type=ChatStreamEventType.TOKEN,
                             payload=ChatStreamToken(delta=event.content),
                         )
+                        if (
+                            title_task is not None
+                            and not title_resolved
+                            and title_task[0].done()
+                        ):
+                            title_resolved = True
+                            persisted_title = self._try_collect_and_persist_title(
+                                future=title_task[0],
+                                user_id=prepared.user_id,
+                                conversation_id=prepared.conversation_id,
+                                user_content=prepared.user_content,
+                                timeout_seconds=0.0,
+                                use_fallback=True,
+                            )
+                            if persisted_title is not None:
+                                yield ChatStreamEvent(
+                                    type=ChatStreamEventType.CONVERSATION_TITLE,
+                                    payload=ChatStreamConversationTitle(
+                                        conversation_id=prepared.conversation_id,
+                                        title=persisted_title,
+                                    ),
+                                )
                         continue
 
                     if isinstance(event, LLMStreamCompletion):
@@ -724,6 +904,27 @@ class ChatService:
                     raise
 
                 lifecycle.mark_assistant_durable()
+
+                if title_task is not None and not title_resolved:
+                    title_resolved = True
+                    remaining = min(1.5, max(0.0, title_task[1] - perf_counter()))
+                    persisted_title = self._try_collect_and_persist_title(
+                        future=title_task[0],
+                        user_id=prepared.user_id,
+                        conversation_id=prepared.conversation_id,
+                        user_content=prepared.user_content,
+                        timeout_seconds=remaining,
+                        use_fallback=True,
+                    )
+                    if persisted_title is not None:
+                        yield ChatStreamEvent(
+                            type=ChatStreamEventType.CONVERSATION_TITLE,
+                            payload=ChatStreamConversationTitle(
+                                conversation_id=prepared.conversation_id,
+                                title=persisted_title,
+                            ),
+                        )
+
                 lifecycle.mark_done()
 
                 retrieved_count = (
@@ -774,6 +975,7 @@ class ChatService:
                         ),
                     },
                 )
+
                 yield ChatStreamEvent(
                     type=ChatStreamEventType.COMPLETE,
                     payload=ChatStreamComplete(
@@ -816,6 +1018,8 @@ class ChatService:
                 )
                 raise
             finally:
+                if title_task is not None:
+                    title_task[0].cancel()
                 if provider_stream is not None:
                     provider_stream.close()
 

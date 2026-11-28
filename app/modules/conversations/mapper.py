@@ -58,6 +58,7 @@ def to_conversation_response(conversation: Conversation) -> ConversationResponse
     return ConversationResponse(
         id=conversation.id,
         knowledge_base_id=conversation.knowledge_base_id,
+        title=conversation.title,
         created_at=conversation.created_at,
         updated_at=conversation.updated_at,
     )

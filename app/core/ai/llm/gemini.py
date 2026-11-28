@@ -170,14 +170,28 @@ class GeminiLLMProvider(LLMProvider):
         "FINISH_REASON_UNSPECIFIED": "unknown",
     }
 
-    def __init__(self, model_name: str | None = None) -> None:
+    def __init__(
+        self,
+        model_name: str | None = None,
+        *,
+        temperature: float | None = None,
+        max_output_tokens: int | None = None,
+        timeout: float | None = None,
+    ) -> None:
         self._model_name = model_name or settings.gemini_chat_model
 
         self._client = ChatGoogleGenerativeAI(
             model=self._model_name,
             api_key=SecretStr(settings.google_api_key),
-            temperature=settings.gemini_chat_temperature,
-            max_output_tokens=settings.gemini_chat_max_output_tokens,
+            temperature=(
+                settings.gemini_chat_temperature if temperature is None else temperature
+            ),
+            max_output_tokens=(
+                settings.gemini_chat_max_output_tokens
+                if max_output_tokens is None
+                else max_output_tokens
+            ),
+            timeout=timeout,
         )
 
     def generate(self, messages: list[ChatMessage]) -> LLMResponse:

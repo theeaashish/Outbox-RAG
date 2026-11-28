@@ -9,6 +9,16 @@ from app.core.config import settings
 from app.core.exceptions import ValidationException
 
 
+def is_gemini_default_model() -> bool:
+    """Return True when the configured default chat model targets Gemini."""
+    default_cfg = settings.default_chat_model.strip().lower()
+    return default_cfg in {
+        "gemini",
+        "google",
+        settings.gemini_chat_model.lower(),
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class ChatModelInfo:
     """Descriptor for an available chat model."""
@@ -33,12 +43,7 @@ class LLMProviderRegistry:
 
     @property
     def _is_gemini_default(self) -> bool:
-        default_cfg = settings.default_chat_model.strip().lower()
-        return default_cfg in {
-            "gemini",
-            "google",
-            settings.gemini_chat_model.lower(),
-        }
+        return is_gemini_default_model()
 
     @property
     def default_model_id(self) -> str:

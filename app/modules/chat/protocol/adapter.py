@@ -7,6 +7,7 @@ from app.modules.chat.protocol import mapper
 from app.modules.chat.service import (
     ChatStreamCitations,
     ChatStreamComplete,
+    ChatStreamConversationTitle,
     ChatStreamEvent,
     ChatStreamEventType,
     ChatStreamMetadata,
@@ -84,6 +85,14 @@ class AGUIProtocolAdapter:
                 )
             )
             return token_frames
+
+        if event.type == ChatStreamEventType.CONVERSATION_TITLE:
+            assert isinstance(event.payload, ChatStreamConversationTitle)
+            custom_event = mapper.to_conversation_title_event(
+                conversation_id=str(event.payload.conversation_id),
+                title=event.payload.title,
+            )
+            return [mapper.encode_event_bytes(custom_event)]
 
         if event.type == ChatStreamEventType.COMPLETE:
             assert isinstance(event.payload, ChatStreamComplete)

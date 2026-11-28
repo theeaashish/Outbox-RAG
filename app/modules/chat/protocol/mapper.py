@@ -91,6 +91,17 @@ def to_metadata_event(*, conversation_id: str, source_count: int) -> CustomEvent
     )
 
 
+def to_conversation_title_event(*, conversation_id: str, title: str) -> CustomEvent:
+    """Create CUSTOM conversation.title event."""
+    return CustomEvent(
+        name="conversation.title",
+        value={
+            "conversationId": conversation_id,
+            "title": title,
+        },
+    )
+
+
 def to_citations_event(*, context: AssembledContext | None) -> CustomEvent:
     """
     Create CUSTOM citations event.
