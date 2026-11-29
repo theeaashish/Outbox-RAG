@@ -1,0 +1,138 @@
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID
+
+from app.core.ai.embeddings.base import EmbeddingGenerator
+from app.core.ai.llm.base import LLMProvider
+from app.core.config import Settings
+
+
+class ChatEffort(StrEnum):
+    """User-selectable reasoning and retrieval effort levels."""
+
+    FAST = "fast"
+    BALANCED = "balanced"
+    DEEP = "deep"
+
+
+class WorkflowLifecycle(Protocol):
+    """
+    Minimal lifecycle contract exposed to workflow nodes.
+
+    Matches the cooperative cancellation and stream-ownership surface of
+    ``ChatStreamLifecycle`` without coupling the workflow layer to FastAPI or
+    controller internals.
+    """
+
+    def accepts_provider_output(self) -> bool: ...
+
+    def register_provider_stream(self, provider_stream: object) -> None: ...
+
+    def close_provider_stream(self) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class WorkflowDeadline:
+    """
+    Absolute generation deadline anchored to ``time.monotonic()``.
+
+    All workflow stages and controller watchdogs for Balanced turns must derive
+    timestamps from ``time.monotonic()`` so remaining budgets are comparable
+    across threads and async boundaries.
+    """
+
+    generation_deadline: float
+
+    @classmethod
+    def from_timeout(
+        cls,
+        timeout_seconds: float,
+        *,
+        now: float | None = None,
+    ) -> WorkflowDeadline:
+        """Create a deadline ``timeout_seconds`` ahead of ``now`` (or monotonic now)."""
+        base = time.monotonic() if now is None else now
+
+        return cls(generation_deadline=base + max(0.0, timeout_seconds))
+
+    def remaining_seconds(self, *, now: float | None = None) -> float:
+        """Return remaining generation budget in seconds, clamped at zero."""
+        current = time.monotonic() if now is None else now
+
+        return max(0.0, self.generation_deadline - current)
+
+    def is_expired(self, *, now: float | None = None) -> bool:
+        """Return True when the generation deadline has elapsed."""
+        return self.remaining_seconds(now=now) <= 0.0
+
+    def cap_timeout(
+        self,
+        stage_timeout_seconds: float,
+        *,
+        now: float | None = None,
+    ) -> float:
+        """Bound a stage-local timeout to the remaining generation budget."""
+        if stage_timeout_seconds <= 0.0:
+            return 0.0
+
+        return min(stage_timeout_seconds, self.remaining_seconds(now=now))
+
+
+@dataclass(frozen=True, slots=True)
+class BalancedWorkflowConfig:
+    """Immutable snapshot of Balanced workflow configuration for a single run."""
+
+    max_hops: int
+    max_planned_queries: int
+    per_query_limit: int
+    max_context_chunks: int
+    max_context_characters: int
+    min_sufficient_chunks: int
+    min_top_similarity: float
+    planner_timeout_seconds: float
+    refiner_timeout_seconds: float
+    embedding_timeout_seconds: float
+    search_timeout_seconds: float
+    planner_max_output_tokens: int
+    refiner_max_output_tokens: int
+
+    @classmethod
+    def from_settings(cls, app_settings: Settings) -> BalancedWorkflowConfig:
+        """Build a run-scoped configuration snapshot from application settings."""
+        return cls(
+            max_hops=app_settings.balanced_max_hops,
+            max_planned_queries=app_settings.balanced_max_planned_queries,
+            per_query_limit=app_settings.balanced_per_query_limit,
+            max_context_chunks=app_settings.balanced_max_context_chunks,
+            max_context_characters=app_settings.balanced_max_context_characters,
+            min_sufficient_chunks=app_settings.balanced_min_sufficient_chunks,
+            min_top_similarity=app_settings.balanced_min_top_similarity,
+            planner_timeout_seconds=app_settings.balanced_planner_timeout_seconds,
+            refiner_timeout_seconds=app_settings.balanced_refiner_timeout_seconds,
+            embedding_timeout_seconds=app_settings.balanced_embedding_timeout_seconds,
+            search_timeout_seconds=app_settings.balanced_search_timeout_seconds,
+            planner_max_output_tokens=app_settings.balanced_planner_max_output_tokens,
+            refiner_max_output_tokens=app_settings.balanced_refiner_max_output_tokens,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class BalancedWorkflowDependencies:
+    """
+    Per-run dependencies injected into the Balanced workflow outside graph state.
+
+    Keeping providers, lifecycle coordination, deadlines, and retrieval clients
+    out of graph state preserves state serializability and avoids leaking ORM or
+    HTTP abstractions into LangGraph nodes.
+    """
+
+    llm_provider: LLMProvider
+    lifecycle: WorkflowLifecycle
+    deadline: WorkflowDeadline
+    assistant_message_id: UUID
+    embedding_generator: EmbeddingGenerator
+    config: BalancedWorkflowConfig

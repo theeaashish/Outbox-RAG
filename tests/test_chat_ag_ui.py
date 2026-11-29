@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.core.ai.context.models import AssembledContext, ContextChunk
@@ -1330,3 +1331,284 @@ def test_adapter_sources_final_empty_when_no_sources():
     assert ev_sources["type"] == "CUSTOM"
     assert ev_sources["name"] == "sources.final"
     assert ev_sources["value"]["sources"] == []
+
+
+# =====================================================================
+# 6. V2 Effort Request Validation & Phase A Compatibility Tests
+# =====================================================================
+
+
+def _mock_ag_ui_controller(conv_id: UUID, *, run_id_override: str | None = None):
+    mock_controller = MagicMock()
+
+    async def _mock_stream_ag_ui(*args, **kwargs):
+        from sse_starlette.sse import EventSourceResponse
+
+        effective_run_id = (
+            kwargs.get("client_run_id") or run_id_override or "server-run"
+        )
+
+        async def _gen():
+            yield (
+                'data: {"type":"RUN_STARTED","threadId":"'
+                + str(conv_id)
+                + '","runId":"'
+                + effective_run_id
+                + '"}\n\n'
+            ).encode("utf-8")
+            yield (
+                'data: {"type":"RUN_FINISHED","threadId":"'
+                + str(conv_id)
+                + '","runId":"'
+                + effective_run_id
+                + '"}\n\n'
+            ).encode("utf-8")
+
+        return EventSourceResponse(_gen())
+
+    mock_controller.stream_ag_ui_message = AsyncMock(side_effect=_mock_stream_ag_ui)
+    return mock_controller
+
+
+@pytest.mark.parametrize(
+    "forwarded_props",
+    [
+        None,
+        {},
+        {"model": "gemini"},
+        {"effort": "fast"},
+        {"effort": " FAST "},
+        {"effort": "fast", "model": "groq"},
+    ],
+)
+def test_v2_stream_route_accepts_omitted_and_fast_effort(
+    forwarded_props: dict[str, Any] | None,
+):
+    conv_id = uuid4()
+    client = TestClient(app)
+    fake_user = _make_fake_user()
+    mock_controller = _mock_ag_ui_controller(conv_id, run_id_override="srv-run-123")
+
+    app.dependency_overrides[get_current_user] = lambda: fake_user
+    app.dependency_overrides[get_chat_controller] = lambda: mock_controller
+
+    try:
+        payload: dict[str, Any] = {
+            "messages": [{"role": "user", "content": "What is our PTO policy?"}],
+        }
+        if forwarded_props is not None:
+            payload["forwardedProps"] = forwarded_props
+
+        res = client.post(
+            f"/api/v2/conversations/{conv_id}/messages/stream",
+            json=payload,
+        )
+        assert res.status_code == 200
+        mock_controller.stream_ag_ui_message.assert_called_once()
+        call_kwargs = mock_controller.stream_ag_ui_message.call_args.kwargs
+        expected_model = (
+            forwarded_props.get("model") if isinstance(forwarded_props, dict) else None
+        )
+        assert call_kwargs["model"] == expected_model
+        assert call_kwargs["client_run_id"] is None
+        assert call_kwargs["conversation_id"] == conv_id
+
+        frames = [
+            json.loads(line[6:].strip())
+            for line in res.text.strip().split("\n\n")
+            if line.startswith("data: ")
+        ]
+        assert frames[0]["type"] == "RUN_STARTED"
+        assert frames[0]["threadId"] == str(conv_id)
+        assert frames[0]["runId"] == "srv-run-123"
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize("effort_value", ["balanced", " BALANCED "])
+def test_v2_stream_route_rejects_balanced_during_phase_a(
+    effort_value: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    conv_id = uuid4()
+    client = TestClient(app)
+    fake_user = _make_fake_user()
+    mock_controller = _mock_ag_ui_controller(conv_id)
+
+    app.dependency_overrides[get_current_user] = lambda: fake_user
+    app.dependency_overrides[get_chat_controller] = lambda: mock_controller
+
+    try:
+        # Phase A must reject balanced even if balanced_enabled=True
+        monkeypatch.setattr(settings, "balanced_enabled", True)
+        res = client.post(
+            f"/api/v2/conversations/{conv_id}/messages/stream",
+            json={
+                "threadId": str(conv_id),
+                "messages": [{"role": "user", "content": "Explain architecture"}],
+                "forwardedProps": {"effort": effort_value},
+            },
+        )
+        assert res.status_code == 400
+        assert res.json()["error"]["message"] == "Balanced mode is not enabled yet"
+        mock_controller.stream_ag_ui_message.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize("effort_value", ["deep", " DEEP "])
+def test_v2_stream_route_rejects_deep_with_expected_message(effort_value: str):
+    conv_id = uuid4()
+    client = TestClient(app)
+    fake_user = _make_fake_user()
+    mock_controller = _mock_ag_ui_controller(conv_id)
+
+    app.dependency_overrides[get_current_user] = lambda: fake_user
+    app.dependency_overrides[get_chat_controller] = lambda: mock_controller
+
+    try:
+        res = client.post(
+            f"/api/v2/conversations/{conv_id}/messages/stream",
+            json={
+                "threadId": str(conv_id),
+                "messages": [{"role": "user", "content": "Deep analysis"}],
+                "forwardedProps": {"effort": effort_value},
+            },
+        )
+        assert res.status_code == 400
+        assert res.json()["error"]["message"] == "Deep research mode is not enabled yet"
+        mock_controller.stream_ag_ui_message.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
+
+
+@pytest.mark.parametrize(
+    "invalid_effort",
+    [
+        "",
+        "   ",
+        "turbo",
+        None,
+        123,
+        1.5,
+        True,
+        False,
+        [],
+        {},
+    ],
+)
+def test_v2_stream_route_rejects_unsupported_effort_values_before_controller(
+    invalid_effort: Any,
+):
+    conv_id = uuid4()
+    client = TestClient(app)
+    fake_user = _make_fake_user()
+    mock_controller = _mock_ag_ui_controller(conv_id)
+
+    app.dependency_overrides[get_current_user] = lambda: fake_user
+    app.dependency_overrides[get_chat_controller] = lambda: mock_controller
+
+    try:
+        res = client.post(
+            f"/api/v2/conversations/{conv_id}/messages/stream",
+            json={
+                "threadId": str(conv_id),
+                "messages": [{"role": "user", "content": "Hello"}],
+                "forwardedProps": {"effort": invalid_effort},
+            },
+        )
+        assert res.status_code == 400
+        mock_controller.stream_ag_ui_message.assert_not_called()
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_v2_stream_route_rejects_unavailable_effort_before_persisting_user_turn(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from sqlalchemy import Table, create_engine, select
+    from sqlalchemy.orm import sessionmaker
+
+    from app.core.ai.context.assembler import ContextAssembler
+    from app.core.ai.prompting.conversational import ConversationalPromptBuilder
+    from app.core.ai.prompting.rag import RAGPromptBuilder
+    from app.core.ai.routing.router import QueryRouter
+    from app.db.base import Base
+    from app.db.models import Conversation, KnowledgeBase, MessageSource
+    from app.repositories.conversation import ConversationRepository
+    from app.repositories.message import MessageRepository
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(
+        engine,
+        tables=[
+            cast(Table, KnowledgeBase.__table__),
+            cast(Table, Conversation.__table__),
+            cast(Table, Message.__table__),
+            cast(Table, MessageSource.__table__),
+        ],
+    )
+    session = sessionmaker(bind=engine)()
+    fake_user = _make_fake_user()
+    kb_id = uuid4()
+    conv_id = uuid4()
+    project_id = uuid4()
+    session.add(
+        KnowledgeBase(
+            id=kb_id,
+            user_id=fake_user.id,
+            project_id=project_id,
+            name="Docs",
+        )
+    )
+    session.add(
+        Conversation(
+            id=conv_id,
+            user_id=fake_user.id,
+            project_id=project_id,
+            knowledge_base_id=kb_id,
+        )
+    )
+    session.commit()
+
+    chat_service = ChatService(
+        db=session,
+        conversation_repository=ConversationRepository(db=session),
+        message_repository=MessageRepository(db=session),
+        retrieval_service=MagicMock(),
+        context_assembler=ContextAssembler(),
+        prompt_builder=RAGPromptBuilder(),
+        conversational_prompt_builder=ConversationalPromptBuilder(),
+        query_router=QueryRouter(),
+        llm_provider=MagicMock(),
+        history_message_limit=20,
+        retrieval_limit=5,
+        similarity_threshold=0.5,
+        stream_max_buffered_characters=65_536,
+    )
+    controller = ChatController(chat_service=chat_service)
+
+    client = TestClient(app)
+    app.dependency_overrides[get_current_user] = lambda: fake_user
+    app.dependency_overrides[get_chat_controller] = lambda: controller
+    monkeypatch.setattr(settings, "balanced_enabled", True)
+
+    try:
+        for effort_val in ("balanced", "deep", 42, None):
+            res = client.post(
+                f"/api/v2/conversations/{conv_id}/messages/stream",
+                json={
+                    "threadId": str(conv_id),
+                    "messages": [{"role": "user", "content": "Should not persist"}],
+                    "forwardedProps": {"effort": effort_val},
+                },
+            )
+            assert res.status_code == 400
+
+        persisted_messages = list(
+            session.scalars(select(Message).where(Message.conversation_id == conv_id))
+        )
+        assert persisted_messages == []
+    finally:
+        app.dependency_overrides.clear()
+        session.close()

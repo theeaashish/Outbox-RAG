@@ -186,6 +186,25 @@ class Settings(BaseSettings):
     outbox_claim_lease_seconds: int = Field(default=300, ge=30)
     max_outbox_attempts: int = Field(default=5, ge=1)
 
+    # balanced rag workflow
+    balanced_enabled: bool = Field(default=False)
+    # Hop semantics: 0 = initial retrieval, 1 = one optional refinement retry
+    balanced_max_hops: int = Field(default=0, ge=0, le=1)
+    balanced_max_planned_queries: int = Field(default=2, ge=1, le=2)
+    balanced_per_query_limit: int = Field(default=4, ge=1, le=10)
+    balanced_max_context_chunks: int = Field(default=8, ge=1, le=20)
+    balanced_max_context_characters: int = Field(default=16_000, ge=500, le=64_000)
+    balanced_min_sufficient_chunks: int = Field(default=3, ge=1, le=10)
+    # Initial heuristic for cosine similarity; calibrate using retrieval evals per embedding model.
+    balanced_min_top_similarity: float = Field(default=0.62, ge=0.0, le=1.0)
+    balanced_planner_timeout_seconds: float = Field(default=6.0, ge=1.0, le=20.0)
+    balanced_refiner_timeout_seconds: float = Field(default=6.0, ge=1.0, le=20.0)
+    balanced_embedding_timeout_seconds: float = Field(default=8.0, ge=1.0, le=20.0)
+    balanced_search_timeout_seconds: float = Field(default=5.0, ge=1.0, le=20.0)
+    balanced_finalization_timeout_seconds: float = Field(default=10.0, ge=1.0, le=30.0)
+    balanced_planner_max_output_tokens: int = Field(default=256, ge=64, le=1024)
+    balanced_refiner_max_output_tokens: int = Field(default=200, ge=64, le=1024)
+
 
 @lru_cache
 def get_settings() -> Settings:

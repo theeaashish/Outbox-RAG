@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Request
 from sse_starlette.sse import EventSourceResponse
 
+from app.core.ai.workflow.models import ChatEffort
 from app.core.config import settings
 from app.core.exceptions import ValidationException
 from app.dependencies.auth import CurrentUser
@@ -81,6 +83,9 @@ async def stream_ag_ui_message(
         if isinstance(prop_model, str):
             model = prop_model
 
+    # 3. Validate effort before invoking controller / persisting user turn
+    _validate_effort(request.forwarded_props)
+
     return await controller.stream_ag_ui_message(
         user_id=current_user.id,
         conversation_id=conversation_id,
@@ -88,4 +93,35 @@ async def stream_ag_ui_message(
         request=http_request,
         client_run_id=request.run_id,
         model=model,
+    )
+
+
+def _validate_effort(forwarded_props: dict[str, Any] | None) -> ChatEffort:
+    """Parse and validate ``forwardedProps.effort`` for v2 AG-UI requests.
+
+    During Phase A, omitted and normalized ``fast`` values resolve to
+    ``ChatEffort.FAST``, while ``balanced`` and ``deep`` are rejected before
+    user-turn persistence.
+    """
+    if forwarded_props is None or "effort" not in forwarded_props:
+        return ChatEffort.FAST
+
+    raw_effort = forwarded_props["effort"]
+    if not isinstance(raw_effort, str):
+        raise ValidationException(
+            "Invalid effort value: expected a string ('fast', 'balanced', or 'deep')"
+        )
+
+    normalized = raw_effort.strip().lower()
+    if normalized == ChatEffort.FAST:
+        return ChatEffort.FAST
+
+    if normalized == ChatEffort.BALANCED:
+        raise ValidationException("Balanced mode is not enabled yet")
+
+    if normalized == ChatEffort.DEEP:
+        raise ValidationException("Deep research mode is not enabled yet")
+
+    raise ValidationException(
+        f"Unsupported effort '{raw_effort.strip()}'. Supported values: fast, balanced, deep"
     )
