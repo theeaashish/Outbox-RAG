@@ -1,0 +1,100 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-backend: &backend
+  image: basic-rag-backend:local
+  pull_policy: never
+  init: true
+  restart: unless-stopped
+  env_file: .env
+  environment:
+    APP_ENV: production
+    APP_DEBUG: "false"
+    DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL to the external PostgreSQL instance}
+    CURSOR_SIGNING_KEY: ${CURSOR_SIGNING_KEY:?Set a production cursor signing key}
+    REDIS_URL: redis://redis:6379/0
+    SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
+    UPLOAD_DIRECTORY: /var/lib/basic-rag/uploads
+  depends_on:
+    redis:
+      condition: service_healthy
+  networks: [default, broker]
+  security_opt:
+    - no-new-privileges:true
+  cap_drop: [ALL]
+  logging: *logging
+
+services:
+  api:
+    <<: *backend
+    build:
+      context: .
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - uploads:/var/lib/basic-rag/uploads
+    healthcheck:
+      test: [CMD, python, -c, 'from urllib.request import urlopen; urlopen("http://127.0.0.1:8000/health", timeout=3).close()']
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: 135s
+
+  worker:
+    <<: *backend
+    command:
+      - celery
+      - -A
+      - app.worker.celery_app:celery_app
+      - worker
+      - --queues=documents,maintenance
+      - --concurrency=1
+      - --loglevel=${LOG_LEVEL:-INFO}
+    volumes:
+      - uploads:/var/lib/basic-rag/uploads
+    # Allow Celery's warm shutdown to drain document ingestion.
+    stop_grace_period: 16m
+
+  beat:
+    <<: *backend
+    # A fixed container name prevents Compose from scaling the scheduler.
+    container_name: basic-rag-beat
+    command:
+      - celery
+      - -A
+      - app.worker.celery_app:celery_app
+      - beat
+      - --schedule=/var/lib/celery/celerybeat-schedule
+      - --loglevel=${LOG_LEVEL:-INFO}
+    volumes:
+      - beat-data:/var/lib/celery
+    stop_grace_period: 30s
+
+  redis:
+    image: redis:8.2.11-bookworm
+    restart: unless-stopped
+    command: [redis-server, --appendonly, "yes", --maxmemory, 256mb, --maxmemory-policy, noeviction]
+    networks: [broker]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: [CMD-SHELL, 'redis-cli ping | grep -qx PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    stop_grace_period: 30s
+    logging: *logging
+
+networks:
+  broker:
+    internal: true
+
+volumes:
+  redis-data:
+  beat-data:
+  uploads:
