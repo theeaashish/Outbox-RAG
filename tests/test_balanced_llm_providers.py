@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 from asyncio import CancelledError
-from collections.abc import Callable, Iterator
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ from typing import Literal, assert_type
 
 import httpx
 import pytest
+from anyio import sleep, to_thread
 from pydantic import BaseModel, ValidationError
 
 from app.core.ai.llm.base import LLMProvider
@@ -35,6 +36,7 @@ from app.modules.chat.streaming import ChatStreamCancelReason, ChatStreamLifecyc
 
 type Vendor = Literal["gemini", "groq"]
 type Handler = Callable[[httpx.Request], httpx.Response]
+type AsyncHandler = Callable[[httpx.Request], Awaitable[httpx.Response]]
 
 MESSAGES = [
     ChatMessage(role=MessageRole.SYSTEM, content="Plan a search."),
@@ -67,8 +69,26 @@ class ProviderTransport:
             self.requests.append(request)
             return self.handler(request)
 
+        async def handle_async_request(
+            _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+        ) -> httpx.Response:
+            self.requests.append(request)
+            if self.async_handler is not None:
+                return await self.async_handler(request)
+            response = self.handler(request)
+            assert isinstance(response.stream, httpx.SyncByteStream)
+            return httpx.Response(
+                response.status_code,
+                headers=response.headers,
+                stream=AsyncTestBody(response.stream),
+            )
+
         self.handler: Handler = lambda _: self.complete('{"queries":["test"]}')
+        self.async_handler: AsyncHandler | None = None
         monkeypatch.setattr(httpx.HTTPTransport, "handle_request", handle_request)
+        monkeypatch.setattr(
+            httpx.AsyncHTTPTransport, "handle_async_request", handle_async_request
+        )
 
     def complete(self, content: object, finish: str = "stop") -> httpx.Response:
         if self.vendor == "gemini":
@@ -444,6 +464,23 @@ class TrackedBody(httpx.SyncByteStream):
         self.closes += 1
 
 
+class AsyncTestBody(httpx.AsyncByteStream):
+    def __init__(self, body: httpx.SyncByteStream) -> None:
+        self.body = body
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        chunks = iter(self.body)
+        while (
+            chunk := await to_thread.run_sync(
+                lambda: next(chunks, None), abandon_on_cancel=True
+            )
+        ) is not None:
+            yield chunk
+
+    async def aclose(self) -> None:
+        self.body.close()
+
+
 @pytest.mark.parametrize("finish", ["stop", "length", "safety", None])
 def test_bounded_stream_completion(
     transport: ProviderTransport, finish: str | None
@@ -545,7 +582,11 @@ def test_cross_thread_close_is_cooperative(
         try:
             assert reading.wait(2)
             assert lifecycle.request_cancel(ChatStreamCancelReason.CLIENT_DISCONNECT)
-            assert not pending.done()
+            if timeout_seconds is None:
+                assert not pending.done()
+            else:
+                assert pending.result(timeout=1) is None
+                assert body.closes == 1
         finally:
             release.set()
         assert pending.result(timeout=2) is None
@@ -753,4 +794,99 @@ def test_bounded_stream_closes_after_malformed_sse_event(
     assert error.value.__cause__ is not None
     assert body.closes == 1
     assert list(stream) == []
+    assert len(transport.requests) == 1
+
+
+class TricklingBody(httpx.AsyncByteStream):
+    def __init__(self, frame: bytes) -> None:
+        self.frame = frame
+        self.started = Event()
+        self.closed = Event()
+        self.chunks = 0
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        while self.chunks < 150:
+            await sleep(0.01)
+            self.chunks += 1
+            if self.chunks == 2:
+                self.started.set()
+            yield self.frame
+
+    async def aclose(self) -> None:
+        self.closed.set()
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_absolute_deadline_stops_trickling_response(
+    transport: ProviderTransport, streamed: bool
+) -> None:
+    # A typical read timeout would allow this response to continue indefinitely.
+    body = TricklingBody(b" ")
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, headers={"content-type": "application/json"}, stream=body
+        )
+
+    transport.async_handler = respond
+    with pytest.raises(AIProviderTimeoutException):
+        if streamed:
+            list(transport.provider.stream(MESSAGES, timeout_seconds=0.5))
+        else:
+            transport.provider.generate_structured(
+                MESSAGES, QueryPlanOutput, timeout_seconds=0.5, max_output_tokens=256
+            )
+    assert body.chunks > 1
+    assert body.closed.is_set()
+    assert len(transport.requests) == 1
+
+
+def test_cancel_while_waiting_for_response_headers(
+    transport: ProviderTransport,
+) -> None:
+    requested, interrupted = Event(), Event()
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        requested.set()
+        try:
+            await sleep(3)
+            raise AssertionError("provider request continued after cancellation")
+        finally:
+            interrupted.set()
+
+    transport.async_handler = respond
+    stream = transport.provider.stream(MESSAGES, timeout_seconds=5)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(next, stream, None)
+        try:
+            assert requested.wait(2)
+        finally:
+            stream.close()
+        assert pending.result(timeout=1) is None
+    assert interrupted.is_set()
+    assert len(transport.requests) == 1
+
+
+def test_cancel_during_trickling_stream_releases_worker(
+    transport: ProviderTransport,
+) -> None:
+    # Groq consumes SSE comments internally. Gemini's line parser waits on a
+    # delimiter for this partial frame, so both stay inside a single SDK read.
+    body = TricklingBody(b": keep-alive\n\n" if transport.vendor == "groq" else b" ")
+    lifecycle = ChatStreamLifecycle()
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=body)
+
+    transport.async_handler = respond
+    stream = transport.provider.stream(MESSAGES, timeout_seconds=5)
+    lifecycle.register_provider_stream(stream)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(next, stream, None)
+        try:
+            assert body.started.wait(2)
+        finally:
+            assert lifecycle.request_cancel(ChatStreamCancelReason.CLIENT_DISCONNECT)
+        assert pending.result(timeout=1) is None
+    assert body.closed.is_set()
     assert len(transport.requests) == 1

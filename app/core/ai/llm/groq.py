@@ -23,6 +23,11 @@ from app.core.ai.llm._bounded_stream import (
     register_stream_response,
     stream_langchain_chunks,
 )
+from app.core.ai.llm._deadline_transport import (
+    DeadlineHTTPTransport,
+    ProviderRequestCancelled,
+    ProviderRequestDeadline,
+)
 from app.core.ai.llm._responses import (
     extract_answer_text,
     validate_request_budget,
@@ -121,6 +126,7 @@ class GroqLLMProvider(LLMProvider):
             http_client = groq.DefaultHttpxClient(
                 follow_redirects=False,
                 event_hooks={"response": [register_stream_response]},
+                transport=DeadlineHTTPTransport(),
             )
             try:
                 client = groq.Groq(
@@ -153,21 +159,22 @@ class GroqLLMProvider(LLMProvider):
             ),
         }
         try:
-            response = self._bounded_client.chat.completions.create(
-                model=self._model_name,
-                messages=[instructions, *self._to_groq_messages(messages)],
-                temperature=self._temperature,
-                max_completion_tokens=max_output_tokens,
-                timeout=timeout_seconds,
-                response_format={"type": "json_object"},
-                include_reasoning=self._include_reasoning,
-                reasoning_format=self._reasoning_format
-                if self._reasoning_format is not None
-                else groq.omit,
-                reasoning_effort="low"
-                if self._include_reasoning is False
-                else groq.omit,
-            )
+            with ProviderRequestDeadline(timeout_seconds).activate():
+                response = self._bounded_client.chat.completions.create(
+                    model=self._model_name,
+                    messages=[instructions, *self._to_groq_messages(messages)],
+                    temperature=self._temperature,
+                    max_completion_tokens=max_output_tokens,
+                    timeout=timeout_seconds,
+                    response_format={"type": "json_object"},
+                    include_reasoning=self._include_reasoning,
+                    reasoning_format=self._reasoning_format
+                    if self._reasoning_format is not None
+                    else groq.omit,
+                    reasoning_effort="low"
+                    if self._include_reasoning is False
+                    else groq.omit,
+                )
         except groq.BadRequestError as exc:
             error = exc.body.get("error") if isinstance(exc.body, dict) else None
             if isinstance(error, dict) and error.get("code") == "json_validate_failed":
@@ -247,6 +254,7 @@ class GroqLLMProvider(LLMProvider):
             return ProviderLLMStream(
                 self._bounded_chunks(self._to_groq_messages(messages), timeout_seconds),
                 model=self._model_name,
+                deadline=ProviderRequestDeadline(timeout_seconds),
             )
 
         try:
@@ -313,6 +321,8 @@ class GroqLLMProvider(LLMProvider):
                     )
                     yield answer, reason, usage
         except (groq.GroqError, httpx.RequestError, json.JSONDecodeError) as exc:
+            if isinstance(exc.__cause__, ProviderRequestCancelled):
+                raise exc.__cause__
             raise classify_ai_exception(exc) from exc
 
     @staticmethod

@@ -7,6 +7,7 @@ from itertools import chain
 from json import JSONDecodeError
 from threading import Lock
 from typing import Any, ClassVar
+from weakref import finalize
 
 import httpx
 from google import genai
@@ -23,6 +24,10 @@ from app.core.ai.llm._bounded_stream import (
     capture_stream_response,
     register_stream_response,
     stream_langchain_chunks,
+)
+from app.core.ai.llm._deadline_transport import (
+    DeadlineHTTPTransport,
+    ProviderRequestDeadline,
 )
 from app.core.ai.llm._responses import (
     extract_answer_text,
@@ -102,17 +107,24 @@ class GeminiLLMProvider(LLMProvider):
     def _bounded_client(self) -> genai.Client:
         with self._bounded_client_lock:
             if self._bounded_sdk is None:
-                self._bounded_sdk = genai.Client(
-                    api_key=self._api_key.get_secret_value(),
-                    vertexai=False,
-                    http_options=types.HttpOptions(
-                        retry_options=types.HttpRetryOptions(attempts=1),
-                        client_args={
-                            "follow_redirects": False,
-                            "event_hooks": {"response": [register_stream_response]},
-                        },
-                    ),
+                http_client = httpx.Client(
+                    transport=DeadlineHTTPTransport(),
+                    event_hooks={"response": [register_stream_response]},
                 )
+                try:
+                    client = genai.Client(
+                        api_key=self._api_key.get_secret_value(),
+                        vertexai=False,
+                        http_options=types.HttpOptions(
+                            retry_options=types.HttpRetryOptions(attempts=1),
+                            httpx_client=http_client,
+                        ),
+                    )
+                except BaseException:
+                    http_client.close()
+                    raise
+                finalize(client, http_client.close)
+                self._bounded_sdk = client
             return self._bounded_sdk
 
     def _bounded_request(
@@ -178,9 +190,10 @@ class GeminiLLMProvider(LLMProvider):
         config.response_json_schema = schema.model_json_schema()
 
         try:
-            response = self._bounded_client.models.generate_content(
-                model=self._model_name, contents=contents, config=config
-            )
+            with ProviderRequestDeadline(timeout_seconds).activate():
+                response = self._bounded_client.models.generate_content(
+                    model=self._model_name, contents=contents, config=config
+                )
 
         except (
             APIError,
@@ -262,7 +275,9 @@ class GeminiLLMProvider(LLMProvider):
                 messages, timeout_seconds, self._max_output_tokens
             )
             return ProviderLLMStream(
-                self._bounded_chunks(contents, config), model=self._model_name
+                self._bounded_chunks(contents, config),
+                model=self._model_name,
+                deadline=ProviderRequestDeadline(timeout_seconds),
             )
 
         try:

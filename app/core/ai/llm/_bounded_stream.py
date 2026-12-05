@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Generator, Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from itertools import chain
 from threading import Lock
@@ -11,6 +11,10 @@ import httpx
 from langchain_core.messages import AIMessageChunk, BaseMessageChunk
 
 from app.core.ai.classification import classify_ai_exception
+from app.core.ai.llm._deadline_transport import (
+    ProviderRequestCancelled,
+    ProviderRequestDeadline,
+)
 from app.core.ai.llm._responses import extract_answer_text
 from app.core.ai.llm.models import (
     LLMStreamCompletion,
@@ -52,11 +56,16 @@ class ProviderLLMStream:
     """Allow cooperative close from the lifecycle while the worker owns a read."""
 
     def __init__(
-        self, source: Generator[AnswerChunk, None, None], *, model: str
+        self,
+        source: Generator[AnswerChunk, None, None],
+        *,
+        model: str,
+        deadline: ProviderRequestDeadline | None = None,
     ) -> None:
         self._lock = Lock()
         self._closed = False
         self._reading = False
+        self._deadline = deadline
         self._iterator = self._events(source, model)
 
     def __iter__(self) -> Iterator[LLMStreamEvent]:
@@ -73,8 +82,15 @@ class ProviderLLMStream:
             self._reading = True
 
         try:
-            event = next(self._iterator)
+            with (
+                self._deadline.activate()
+                if self._deadline is not None
+                else nullcontext()
+            ):
+                event = next(self._iterator)
 
+        except ProviderRequestCancelled:
+            raise StopIteration from None
         except BaseException:
             self.close()
             raise
@@ -99,6 +115,8 @@ class ProviderLLMStream:
             self._closed = True
             reading = self._reading
 
+        if self._deadline is not None:
+            self._deadline.cancel()
         if not reading:
             self._iterator.close()
 

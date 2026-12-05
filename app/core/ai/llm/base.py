@@ -29,7 +29,7 @@ class LLMProvider(ABC):
         timeout_seconds: float,
         max_output_tokens: int,
     ) -> T:
-        """Validate a structured response from a single bounded provider attempt."""
+        """Validate a structured response from one attempt with an absolute I/O deadline."""
         raise NotImplementedError
 
     @abstractmethod
@@ -39,5 +39,5 @@ class LLMProvider(ABC):
         *,
         timeout_seconds: float | None = None,
     ) -> LLMStream:
-        """Stream an answer, using one attempt and bounded I/O if given a timeout."""
+        """Stream an answer, using one attempt and an absolute I/O deadline if timed."""
         raise NotImplementedError
