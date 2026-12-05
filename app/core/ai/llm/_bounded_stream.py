@@ -10,11 +10,11 @@ from threading import Lock
 import httpx
 from langchain_core.messages import AIMessageChunk, BaseMessageChunk
 
-from app.core.ai.classification import classify_ai_exception
-from app.core.ai.llm._deadline_transport import (
+from app.core.ai._deadline_transport import (
     ProviderRequestCancelled,
     ProviderRequestDeadline,
 )
+from app.core.ai.classification import classify_ai_exception
 from app.core.ai.llm._responses import extract_answer_text
 from app.core.ai.llm.models import (
     LLMStreamCompletion,
@@ -42,7 +42,7 @@ def register_stream_response(response: httpx.Response) -> None:
 
 
 @contextmanager
-def capture_stream_response(cleanup: ExitStack) -> Iterator[None]:
+def capture_stream_response(cleanup: ExitStack) -> Generator[None]:
     # Scope registration to opening the stream, before control returns to callers.
     token = _stream_cleanup.set(cleanup)
 

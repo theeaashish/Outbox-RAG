@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import ClassVar
+from uuid import UUID
 
 from app.core.ai.context.models import AssembledContext, ContextChunk
-from app.core.ai.retrieval.models import RetrievedChunk
+from app.core.ai.retrieval.models import RetrievedChunk, RetrievedChunkDTO
 from app.core.config import settings
 from app.core.exceptions import ValidationException
 
@@ -35,7 +37,7 @@ class ContextAssembler:
         self,
         *,
         query: str,
-        retrieved_chunks: list[RetrievedChunk],
+        retrieved_chunks: Sequence[RetrievedChunk | RetrievedChunkDTO],
         max_characters: int | None = None,
     ) -> AssembledContext:
         """
@@ -52,7 +54,13 @@ class ContextAssembler:
                 f"Context character budget must be at least {self.MIN_CONTEXT_CHARACTERS} characters"
             )
 
-        deduplicated = self._deduplicate_chunks(retrieved_chunks)
+        chunks = [
+            RetrievedChunkDTO.from_retrieved_chunk(item)
+            if isinstance(item, RetrievedChunk)
+            else item
+            for item in retrieved_chunks
+        ]
+        deduplicated = self._deduplicate_chunks(chunks)
         if not deduplicated:
             return AssembledContext(
                 query=query,
@@ -73,16 +81,16 @@ class ContextAssembler:
 
     def _deduplicate_chunks(
         self,
-        retrieved_chunks: list[RetrievedChunk],
-    ) -> list[RetrievedChunk]:
+        retrieved_chunks: list[RetrievedChunkDTO],
+    ) -> list[RetrievedChunkDTO]:
         """
         Deduplicate chunks by (document_id, chunk_index), retaining the one with highest similarity.
         Preserves similarity-descending order.
         """
-        best_by_key: dict[tuple[object, int], RetrievedChunk] = {}
+        best_by_key: dict[tuple[UUID, int], RetrievedChunkDTO] = {}
 
         for item in retrieved_chunks:
-            key = (item.chunk.document_id, item.chunk.chunk_index)
+            key = (item.document_id, item.chunk_index)
             existing = best_by_key.get(key)
             if existing is None or item.similarity > existing.similarity:
                 best_by_key[key] = item
@@ -115,7 +123,7 @@ class ContextAssembler:
     def _budget_and_render(
         self,
         *,
-        deduplicated: list[RetrievedChunk],
+        deduplicated: list[RetrievedChunkDTO],
         budget: int,
     ) -> tuple[list[ContextChunk], str]:
         """
@@ -124,12 +132,8 @@ class ContextAssembler:
         The budget applies to the complete rendered block (headers, separators, markers, and content).
         """
         first_item = deduplicated[0]
-        first_doc_name = (
-            first_item.chunk.document.title
-            if first_item.chunk.document and first_item.chunk.document.title
-            else "Untitled"
-        )
-        first_content = self._sanitize_for_serialization(first_item.chunk.content)
+        first_doc_name = first_item.document_title
+        first_content = self._sanitize_for_serialization(first_item.content)
         first_provenance = first_item.provenance
 
         first_header = self._format_source_header(
@@ -148,10 +152,10 @@ class ContextAssembler:
 
             chunk = ContextChunk(
                 citation=1,
-                chunk_id=first_item.chunk.id,
-                document_id=first_item.chunk.document_id,
+                chunk_id=first_item.chunk_id,
+                document_id=first_item.document_id,
                 document_name=first_doc_name,
-                chunk_index=first_item.chunk.chunk_index,
+                chunk_index=first_item.chunk_index,
                 similarity=first_item.similarity,
                 content=truncated_content,
                 page_start=first_provenance.page_start,
@@ -162,10 +166,10 @@ class ContextAssembler:
         included_chunks: list[ContextChunk] = [
             ContextChunk(
                 citation=1,
-                chunk_id=first_item.chunk.id,
-                document_id=first_item.chunk.document_id,
+                chunk_id=first_item.chunk_id,
+                document_id=first_item.document_id,
                 document_name=first_doc_name,
-                chunk_index=first_item.chunk.chunk_index,
+                chunk_index=first_item.chunk_index,
                 similarity=first_item.similarity,
                 content=first_content,
                 page_start=first_provenance.page_start,
@@ -177,12 +181,8 @@ class ContextAssembler:
 
         for item in deduplicated[1:]:
             next_citation = len(included_chunks) + 1
-            doc_name = (
-                item.chunk.document.title
-                if item.chunk.document and item.chunk.document.title
-                else "Untitled"
-            )
-            content = self._sanitize_for_serialization(item.chunk.content)
+            doc_name = item.document_title
+            content = self._sanitize_for_serialization(item.content)
             provenance = item.provenance
 
             header = self._format_source_header(
@@ -198,10 +198,10 @@ class ContextAssembler:
                 included_chunks.append(
                     ContextChunk(
                         citation=next_citation,
-                        chunk_id=item.chunk.id,
-                        document_id=item.chunk.document_id,
+                        chunk_id=item.chunk_id,
+                        document_id=item.document_id,
                         document_name=doc_name,
-                        chunk_index=item.chunk.chunk_index,
+                        chunk_index=item.chunk_index,
                         similarity=item.similarity,
                         content=content,
                         page_start=provenance.page_start,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 from app.core.exceptions import DatabaseException
 from app.db.models import DocumentChunk
@@ -103,3 +104,31 @@ class RetrievedChunk:
     def provenance(self) -> ChunkProvenance:
         """Typed provenance view parsed defensively from canonical chunk metadata."""
         return ChunkProvenance.from_metadata(self.chunk.chunk_metadata)
+
+
+@dataclass(slots=True, frozen=True)
+class RetrievedChunkDTO:
+    """Retrieval evidence that can outlive the session that loaded it."""
+
+    chunk_id: UUID
+    document_id: UUID
+    document_title: str
+    chunk_index: int
+    content: str
+    provenance: ChunkProvenance
+    similarity: float
+
+    @classmethod
+    def from_retrieved_chunk(cls, retrieved: RetrievedChunk) -> RetrievedChunkDTO:
+        """Copy the chunk and its eagerly loaded document while available."""
+        chunk = retrieved.chunk
+        document = chunk.document
+        return cls(
+            chunk_id=chunk.id,
+            document_id=chunk.document_id,
+            document_title=(document.title or "Untitled") if document else "Untitled",
+            chunk_index=chunk.chunk_index,
+            content=chunk.content,
+            provenance=retrieved.provenance,
+            similarity=retrieved.similarity,
+        )

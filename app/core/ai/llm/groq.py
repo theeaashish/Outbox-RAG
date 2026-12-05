@@ -15,6 +15,11 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_groq import ChatGroq
 from pydantic import BaseModel, SecretStr
 
+from app.core.ai._deadline_transport import (
+    DeadlineHTTPTransport,
+    ProviderRequestCancelled,
+    ProviderRequestDeadline,
+)
 from app.core.ai.classification import classify_ai_exception
 from app.core.ai.llm._bounded_stream import (
     AnswerChunk,
@@ -22,11 +27,6 @@ from app.core.ai.llm._bounded_stream import (
     capture_stream_response,
     register_stream_response,
     stream_langchain_chunks,
-)
-from app.core.ai.llm._deadline_transport import (
-    DeadlineHTTPTransport,
-    ProviderRequestCancelled,
-    ProviderRequestDeadline,
 )
 from app.core.ai.llm._responses import (
     extract_answer_text,

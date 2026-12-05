@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import json
+from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import MagicMock
 from uuid import uuid4
 
 import httpx
 import pytest
+from anyio import sleep
 from google.genai.errors import APIError, ClientError, ServerError
 from langchain_core.embeddings import Embeddings
 
 from app.core.ai.embeddings.gemini import GeminiEmbeddingGenerator
+from app.core.config import settings
 from app.core.constants import EMBEDDING_DIMENSION
 from app.core.exceptions import (
+    AIProviderTimeoutException,
     AIServiceException,
     TransientAIServiceException,
     ValidationException,
@@ -23,6 +28,14 @@ from app.repositories.document_chunk import DocumentChunkRepository
 def _make_vector(dim: int = EMBEDDING_DIMENSION, val: float = 0.05) -> list[float]:
     """Helper to generate a valid float vector of specified dimension."""
     return [val] * dim
+
+
+def _streamed_json(status: int, payload: dict[str, Any]) -> httpx.Response:
+    return httpx.Response(
+        status,
+        stream=httpx.ByteStream(json.dumps(payload).encode()),
+        headers={"Content-Type": "application/json"},
+    )
 
 
 _UNSET = object()
@@ -103,6 +116,113 @@ def test_embed_query_happy_path():
     result = generator.embed_query("valid search query")
     assert result == expected_vector
     assert len(result) == EMBEDDING_DIMENSION
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_error"),
+    [(200, None), (503, TransientAIServiceException), (401, AIServiceException)],
+)
+def test_bounded_embedding_transport_uses_one_attempt(
+    monkeypatch: pytest.MonkeyPatch, status: int, expected_error: type[Exception] | None
+):
+    monkeypatch.setattr(settings, "google_api_key", "test-key")
+    bounded_requests: list[httpx.Request] = []
+    regular_requests: list[httpx.Request] = []
+    vector = _make_vector()
+
+    def respond(
+        _transport: httpx.HTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        regular_requests.append(request)
+        return httpx.Response(200, json={"embeddings": [{"values": vector}]})
+
+    async def bounded_respond(
+        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        bounded_requests.append(request)
+        if status == 200:
+            return _streamed_json(status, {"embeddings": [{"values": vector}]})
+        return _streamed_json(status, {"error": {"code": status, "message": "failure"}})
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", respond)
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", bounded_respond
+    )
+    generator = GeminiEmbeddingGenerator(model_name="gemini-embedding-001")
+
+    if expected_error is None:
+        assert generator.embed_query("search", timeout_seconds=0.875) == vector
+    else:
+        with pytest.raises(expected_error) as exc:
+            generator.embed_query("search", timeout_seconds=0.875)
+        assert type(exc.value) is expected_error
+
+    assert generator.embed_query("search") == vector
+    assert generator.embed_documents(["source"]) == [vector]
+    [bounded] = bounded_requests
+    regular_query, regular_document = regular_requests
+    assert bounded.url == regular_query.url
+    body = json.loads(bounded.content)
+    assert body == json.loads(regular_query.content)
+    assert body["requests"][0]["taskType"] == "RETRIEVAL_QUERY"
+    assert body["requests"][0]["outputDimensionality"] == EMBEDDING_DIMENSION
+    assert (
+        json.loads(regular_document.content)["requests"][0]["taskType"]
+        == "RETRIEVAL_DOCUMENT"
+    )
+    assert bounded.extensions["timeout"] == dict.fromkeys(
+        ("connect", "read", "write", "pool"), 0.875
+    )
+    assert bounded.headers["X-Server-Timeout"] == "10"
+    assert regular_query.extensions["timeout"] != bounded.extensions["timeout"]
+    assert regular_document.extensions["timeout"] != bounded.extensions["timeout"]
+
+
+def test_bounded_embedding_times_out_while_receiving_response_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(settings, "google_api_key", "test-key")
+    requests: list[httpx.Request] = []
+
+    class DripBody(httpx.AsyncByteStream):
+        chunks_sent = 0
+        closed = False
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            for _ in range(100):
+                self.chunks_sent += 1
+                yield b" "
+                await sleep(0.01)
+            pytest.fail(
+                "The provider deadline allowed a continuously active response to finish"
+            )
+
+        async def aclose(self) -> None:
+            self.closed = True
+
+    body = DripBody()
+
+    async def respond(
+        _transport: httpx.AsyncHTTPTransport, request: httpx.Request
+    ) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return _streamed_json(200, {"embeddings": [{"values": _make_vector()}]})
+        return httpx.Response(200, stream=body)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    generator = GeminiEmbeddingGenerator(embeddings=_MockEmbeddings())
+    generator.embed_query("warm the bounded client", timeout_seconds=2)
+
+    with pytest.raises(AIProviderTimeoutException):
+        generator.embed_query("search", timeout_seconds=0.2)
+    assert len(requests) == 2
+    assert body.chunks_sent >= 2
+    assert body.closed
+
+    with pytest.raises(AIProviderTimeoutException):
+        generator.embed_query("out of time", timeout_seconds=0)
+    assert len(requests) == 2
 
 
 # ==============================================================================

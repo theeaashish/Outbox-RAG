@@ -7,7 +7,6 @@ from itertools import chain
 from json import JSONDecodeError
 from threading import Lock
 from typing import Any, ClassVar
-from weakref import finalize
 
 import httpx
 from google import genai
@@ -17,6 +16,11 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_google_genai import ChatGoogleGenerativeAI
 from pydantic import BaseModel, SecretStr
 
+from app.core.ai._deadline_transport import ProviderRequestDeadline
+from app.core.ai._gemini_transport import (
+    create_bounded_gemini_client,
+    gemini_request_http_options,
+)
 from app.core.ai.classification import classify_ai_exception
 from app.core.ai.llm._bounded_stream import (
     AnswerChunk,
@@ -24,10 +28,6 @@ from app.core.ai.llm._bounded_stream import (
     capture_stream_response,
     register_stream_response,
     stream_langchain_chunks,
-)
-from app.core.ai.llm._deadline_transport import (
-    DeadlineHTTPTransport,
-    ProviderRequestDeadline,
 )
 from app.core.ai.llm._responses import (
     extract_answer_text,
@@ -42,7 +42,7 @@ from app.core.ai.llm.models import (
     LLMUsage,
 )
 from app.core.config import settings
-from app.core.exceptions import AIProviderTimeoutException, AIServiceException
+from app.core.exceptions import AIServiceException
 from app.db.models.enums import MessageRole
 
 logger = logging.getLogger(__name__)
@@ -107,24 +107,10 @@ class GeminiLLMProvider(LLMProvider):
     def _bounded_client(self) -> genai.Client:
         with self._bounded_client_lock:
             if self._bounded_sdk is None:
-                http_client = httpx.Client(
-                    transport=DeadlineHTTPTransport(),
-                    event_hooks={"response": [register_stream_response]},
+                self._bounded_sdk = create_bounded_gemini_client(
+                    self._api_key.get_secret_value(),
+                    response_hook=register_stream_response,
                 )
-                try:
-                    client = genai.Client(
-                        api_key=self._api_key.get_secret_value(),
-                        vertexai=False,
-                        http_options=types.HttpOptions(
-                            retry_options=types.HttpRetryOptions(attempts=1),
-                            httpx_client=http_client,
-                        ),
-                    )
-                except BaseException:
-                    http_client.close()
-                    raise
-                finalize(client, http_client.close)
-                self._bounded_sdk = client
             return self._bounded_sdk
 
     def _bounded_request(
@@ -134,11 +120,7 @@ class GeminiLLMProvider(LLMProvider):
         max_output_tokens: int,
     ) -> tuple[list[types.Content], types.GenerateContentConfig]:
         validate_request_budget(timeout_seconds, max_output_tokens)
-        timeout_ms = int(timeout_seconds * 1000)
-        if timeout_ms == 0:
-            raise AIProviderTimeoutException(
-                "Gemini time budget is below one millisecond"
-            )
+        http_options = gemini_request_http_options(timeout_seconds)
 
         instructions: list[types.Part] = []
         contents: list[types.Content] = []
@@ -166,12 +148,7 @@ class GeminiLLMProvider(LLMProvider):
             automatic_function_calling=types.AutomaticFunctionCallingConfig(
                 disable=True
             ),
-            http_options=types.HttpOptions(
-                timeout=timeout_ms,
-                # The SDK derives this header from the HTTPX timeout by default.
-                # Gemini rejects server deadlines below 10 seconds.
-                headers={"X-Server-Timeout": "10"} if timeout_ms < 10_000 else None,
-            ),
+            http_options=http_options,
         )
 
     def generate_structured[T: BaseModel](

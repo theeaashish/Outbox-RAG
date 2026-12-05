@@ -3,12 +3,20 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Sequence
+from threading import Lock
 from typing import Any
 
+from google import genai
+from google.genai import types
 from langchain_core.embeddings import Embeddings
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from pydantic import SecretStr
 
+from app.core.ai._deadline_transport import ProviderRequestDeadline
+from app.core.ai._gemini_transport import (
+    create_bounded_gemini_client,
+    gemini_request_http_options,
+)
 from app.core.ai.classification import classify_ai_exception
 from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.config import settings
@@ -28,12 +36,15 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
         model_name: str | None = None,
     ) -> None:
         self._model_name = model_name or settings.gemini_embedding_model
+        self._api_key = SecretStr(settings.google_api_key)
+        self._bounded_client_lock = Lock()
+        self._bounded_sdk: genai.Client | None = None
         if embeddings is not None:
             self._embeddings = embeddings
         else:
             self._embeddings = GoogleGenerativeAIEmbeddings(
                 model=self._model_name,
-                api_key=SecretStr(settings.google_api_key),
+                api_key=self._api_key,
                 output_dimensionality=EMBEDDING_DIMENSION,
             )
 
@@ -74,7 +85,34 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
 
         return validated
 
-    def embed_query(self, text: str) -> list[float]:
+    def _embed_bounded_query(self, text: str, timeout_seconds: float) -> list[float]:
+        deadline = ProviderRequestDeadline(timeout_seconds)
+        options = gemini_request_http_options(timeout_seconds)
+        with self._bounded_client_lock:
+            if self._bounded_sdk is None:
+                self._bounded_sdk = create_bounded_gemini_client(
+                    self._api_key.get_secret_value()
+                )
+            client = self._bounded_sdk
+
+        with deadline.activate():
+            response = client.models.embed_content(
+                model=self._model_name,
+                contents=text,
+                config=types.EmbedContentConfig(
+                    task_type="RETRIEVAL_QUERY",
+                    output_dimensionality=EMBEDDING_DIMENSION,
+                    http_options=options,
+                ),
+            )
+
+        if not response.embeddings or len(response.embeddings) != 1:
+            raise AIServiceException("Provider must return one query embedding")
+        return self._validate_vector(response.embeddings[0].values)
+
+    def embed_query(
+        self, text: str, *, timeout_seconds: float | None = None
+    ) -> list[float]:
         """Generate an embedding for a single query text."""
         if not isinstance(text, str):
             raise ValidationException("Query text must be a string")
@@ -82,8 +120,10 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
             raise ValidationException("Query text cannot be empty")
 
         try:
-            raw_embedding = self._embeddings.embed_query(text)
-            result = self._validate_vector(raw_embedding)
+            if timeout_seconds is None:
+                result = self._validate_vector(self._embeddings.embed_query(text))
+            else:
+                result = self._embed_bounded_query(text, timeout_seconds)
         except (ValidationException, AIServiceException):
             raise
         except Exception as exc:

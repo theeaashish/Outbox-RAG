@@ -15,11 +15,15 @@ class EmbeddingGenerator(ABC):
     """
 
     @abstractmethod
-    def embed_query(self, text: str) -> list[float]:
+    def embed_query(
+        self, text: str, *, timeout_seconds: float | None = None
+    ) -> list[float]:
         """Generate an embedding for a single query text.
 
         Args:
             text: Non-empty query string.
+            timeout_seconds: Optional request budget in seconds. Bounded
+                requests make at most one provider attempt.
 
         Returns:
             A list of floats with length equal to EMBEDDING_DIMENSION.

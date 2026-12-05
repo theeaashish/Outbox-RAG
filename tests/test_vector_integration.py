@@ -1,17 +1,25 @@
 import math
 from collections.abc import Generator
-from uuid import uuid4
+from unittest.mock import MagicMock
+from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import delete, event, text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.core.ai.embeddings.base import EmbeddingGenerator
+from app.core.ai.retrieval.models import ChunkProvenance, RetrievedChunkDTO
+from app.core.ai.workflow.models import BalancedWorkflowConfig, WorkflowDeadline
+from app.core.config import settings
 from app.core.constants import EMBEDDING_DIMENSION, MAX_RETRIEVAL_LIMIT
 from app.core.exceptions import ValidationException
+from app.db.bounded_read import _read_engine
 from app.db.database import engine
 from app.db.models import Document, DocumentChunk, KnowledgeBase, Project, User
 from app.db.models.enums import DocumentStatus
+from app.modules.chat.streaming import ChatStreamLifecycle
+from app.modules.retrieval.detached import retrieve_detached
 from app.repositories.document_chunk import DocumentChunkRepository
 
 
@@ -95,6 +103,127 @@ def _create_hierarchy(
     session.flush()
 
     return user, project, kb, doc
+
+
+def test_detached_search_preserves_evidence_and_closes_each_session(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+):
+    user, _, kb, document = _create_hierarchy(db_session)
+    other_user, _, _, _ = _create_hierarchy(db_session)
+    other_project = Project(user_id=user.id, name="Second Project")
+    db_session.add(other_project)
+    db_session.flush()
+    other_kb = KnowledgeBase(
+        user_id=user.id, project_id=other_project.id, name="Second KB"
+    )
+    db_session.add(other_kb)
+    db_session.flush()
+
+    def create_document(knowledge_base_id: UUID, status: DocumentStatus) -> Document:
+        extra = Document(
+            knowledge_base_id=knowledge_base_id,
+            title="Excluded document",
+            filename="other.pdf",
+            mime_type="application/pdf",
+            storage_path=f"storage/{uuid4().hex}.pdf",
+            sha256_hash=uuid4().hex,
+            file_size=1,
+            status=status,
+        )
+        db_session.add(extra)
+        db_session.flush()
+        return extra
+
+    pending = create_document(kb.id, DocumentStatus.PROCESSING)
+    out_of_scope = create_document(other_kb.id, DocumentStatus.READY)
+    query_vector = _unit_vector(0)
+    valid_vector = [0.8, 0.6] + [0.0] * (EMBEDDING_DIMENSION - 2)
+    chunk = DocumentChunk(
+        document_id=document.id,
+        chunk_index=3,
+        content="Portable evidence",
+        embedding=valid_vector,
+        chunk_metadata={"page_start": 2, "page_end": 4, "source_block_indexes": [1, 3]},
+    )
+    db_session.add_all(
+        [
+            chunk,
+            *[
+                DocumentChunk(
+                    document_id=doc_id,
+                    chunk_index=index,
+                    content="Excluded evidence",
+                    embedding=vector,
+                )
+                for doc_id, index, vector in (
+                    (pending.id, 0, query_vector),
+                    (out_of_scope.id, 0, query_vector),
+                    (document.id, 1, _unit_vector(1)),
+                )
+            ],
+        ]
+    )
+    db_session.flush()
+    user_ids = (user.id, other_user.id)
+    kb_id, doc_id, title, chunk_id = kb.id, document.id, document.title, chunk.id
+    db_session.commit()
+
+    active_connections: set[object] = set()
+    connection_events: list[str] = []
+    sync_engine = _read_engine.sync_engine
+
+    def checked_out(connection: object, _record: object, _proxy: object) -> None:
+        active_connections.add(connection)
+        connection_events.append("checkout")
+
+    def checked_in(connection: object, _record: object) -> None:
+        active_connections.remove(connection)
+        connection_events.append("checkin")
+
+    def embed(_query: str, *, timeout_seconds: float) -> list[float]:
+        assert not active_connections
+        assert 0 < timeout_seconds <= 3
+        return query_vector
+
+    embedding_generator = MagicMock(spec=EmbeddingGenerator)
+    embedding_generator.embed_query.side_effect = embed
+    config = BalancedWorkflowConfig.from_settings(settings)
+    monkeypatch.setattr(settings, "similarity_threshold", 0.7)
+    event.listen(sync_engine, "checkout", checked_out)
+    event.listen(sync_engine, "checkin", checked_in)
+    try:
+
+        def search(user_id: UUID, query: str) -> list[RetrievedChunkDTO]:
+            return retrieve_detached(
+                user_id=user_id,
+                knowledge_base_id=kb_id,
+                query=query,
+                embedding_generator=embedding_generator,
+                config=config,
+                deadline=WorkflowDeadline.from_timeout(3),
+                lifecycle=ChatStreamLifecycle(),
+            )
+
+        [hit] = search(user_ids[0], "in scope")
+        assert not active_connections
+        assert search(user_ids[1], "other tenant") == []
+        assert not active_connections
+        assert connection_events == ["checkout", "checkin"] * 2
+        assert embedding_generator.embed_query.call_count == 2
+        assert hit.chunk_id == chunk_id
+        assert hit.document_id == doc_id
+        assert hit.document_title == title
+        assert hit.chunk_index == 3
+        assert hit.content == "Portable evidence"
+        assert hit.provenance == ChunkProvenance(
+            source_block_indexes=(1, 3), page_start=2, page_end=4
+        )
+        assert hit.similarity == pytest.approx(0.8, abs=1e-6)
+    finally:
+        event.remove(sync_engine, "checkout", checked_out)
+        event.remove(sync_engine, "checkin", checked_in)
+        db_session.execute(delete(User).where(User.id.in_(user_ids)))
+        db_session.commit()
 
 
 # ==============================================================================

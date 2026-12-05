@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from asyncio import CancelledError
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Generator, Iterator
 from concurrent.futures import CancelledError as FutureCancelledError
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -28,7 +28,7 @@ class ProviderRequestDeadline:
         self._active: tuple[BlockingPortal, CancelScope] | None = None
 
     @contextmanager
-    def activate(self) -> Iterator[None]:
+    def activate(self) -> Generator[None]:
         token = _request_deadline.set(self)
         try:
             yield
