@@ -1,12 +1,12 @@
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, AIMessageChunk
 
-from app.core.ai.llm.groq import GroqLLMProvider, _GroqLLMStream
+from app.core.ai.llm._bounded_stream import stream_langchain_chunks
+from app.core.ai.llm.groq import GroqLLMProvider
 from app.core.ai.llm.models import ChatMessage, LLMStreamCompletion, LLMStreamDelta
 from app.core.exceptions import AIServiceException, TransientAIServiceException
 from app.db.models.enums import MessageRole
@@ -110,8 +110,8 @@ def test_groq_provider_timeout_translates_to_transient_exception():
 
 def test_groq_stream_emits_deltas_and_completion():
     chunks = [
-        SimpleNamespace(content="Groq ", response_metadata={}, usage_metadata=None),
-        SimpleNamespace(
+        AIMessageChunk(content="Groq ", response_metadata={}, usage_metadata=None),
+        AIMessageChunk(
             content="rocks!",
             response_metadata={"finish_reason": "stop"},
             usage_metadata={
@@ -121,10 +121,11 @@ def test_groq_stream_emits_deltas_and_completion():
             },
         ),
     ]
-    stream = _GroqLLMStream(
+    stream = stream_langchain_chunks(
         source=iter(chunks),
-        model_name="openai/gpt-oss-120b",
+        model="openai/gpt-oss-120b",
         message_count=1,
+        normalize_finish_reason=GroqLLMProvider._normalize_finish_reason,
     )
     events = list(stream)
 

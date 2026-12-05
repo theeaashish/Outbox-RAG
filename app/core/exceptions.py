@@ -165,6 +165,18 @@ class TransientAIServiceException(AIServiceException):
     """Raised when an AI provider failure may succeed on retry."""
 
 
+class AIProviderTimeoutException(TransientAIServiceException):
+    """Raised when a provider operation exhausts its local time budget."""
+
+
+class AIRateLimitException(TransientAIServiceException):
+    """Raised when a provider applies a rate limit."""
+
+
+class StructuredOutputException(AIServiceException):
+    """Raised when the model's structured answer is invalid or incomplete."""
+
+
 class TransientDatabaseException(DatabaseException):
     """Raised when a database failure may succeed on retry."""
 

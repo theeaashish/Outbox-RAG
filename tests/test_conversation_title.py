@@ -8,6 +8,7 @@ from typing import cast
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+from pydantic import BaseModel
 from sqlalchemy import Table, create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -51,6 +52,23 @@ from app.modules.chat.service import (
 )
 from app.modules.conversations.mapper import to_conversation_response
 from app.repositories.conversation import ConversationRepository
+
+
+class _TitleOnlyProvider(LLMProvider):
+    def generate_structured[T: BaseModel](
+        self,
+        messages: list[ChatMessage],
+        schema: type[T],
+        *,
+        timeout_seconds: float,
+        max_output_tokens: int,
+    ) -> T:
+        raise NotImplementedError
+
+    def stream(
+        self, messages: list[ChatMessage], *, timeout_seconds: float | None = None
+    ) -> LLMStream:
+        raise NotImplementedError
 
 
 def _sqlite_session():
@@ -374,7 +392,7 @@ def test_stream_prepared_turn_does_not_block_ttft_and_emits_title_before_complet
 
     first_token_yielded = threading.Event()
 
-    class _SlowTitleProvider(LLMProvider):
+    class _SlowTitleProvider(_TitleOnlyProvider):
         def generate(self, messages: list[ChatMessage]) -> LLMResponse:
             first_token_yielded.wait(timeout=2.0)
             return LLMResponse(
@@ -383,9 +401,6 @@ def test_stream_prepared_turn_does_not_block_ttft_and_emits_title_before_complet
                 finish_reason="stop",
                 usage=None,
             )
-
-        def stream(self, messages: list[ChatMessage]) -> LLMStream:
-            raise NotImplementedError
 
     service = _build_chat_service_for_title_tests(
         title_generator=ConversationTitleGenerator(
@@ -563,7 +578,7 @@ def test_sanitize_title_strips_inline_markdown_and_uses_runtime_max_length(
 def test_title_generator_wraps_user_content_in_xml_tags():
     captured_messages: list[list[ChatMessage]] = []
 
-    class _CapturingProvider(LLMProvider):
+    class _CapturingProvider(_TitleOnlyProvider):
         def generate(self, messages: list[ChatMessage]) -> LLMResponse:
             captured_messages.append(messages)
             return LLMResponse(
@@ -572,9 +587,6 @@ def test_title_generator_wraps_user_content_in_xml_tags():
                 finish_reason="stop",
                 usage=None,
             )
-
-        def stream(self, messages: list[ChatMessage]) -> LLMStream:
-            raise NotImplementedError
 
     generator = ConversationTitleGenerator(llm_provider=_CapturingProvider())
     title = generator.generate(
@@ -628,7 +640,7 @@ def test_try_collect_and_persist_title_uses_fallback_on_timeout():
 def test_lifecycle_not_marked_done_before_conversation_title_yield():
     from app.modules.chat.streaming import ChatStreamState
 
-    class _ImmediateTitleProvider(LLMProvider):
+    class _ImmediateTitleProvider(_TitleOnlyProvider):
         def generate(self, messages: list[ChatMessage]) -> LLMResponse:
             return LLMResponse(
                 content="Stream Lifecycle Title",
@@ -636,9 +648,6 @@ def test_lifecycle_not_marked_done_before_conversation_title_yield():
                 finish_reason="stop",
                 usage=None,
             )
-
-        def stream(self, messages: list[ChatMessage]) -> LLMStream:
-            raise NotImplementedError
 
     service = _build_chat_service_for_title_tests(
         title_generator=ConversationTitleGenerator(

@@ -1,22 +1,13 @@
 from __future__ import annotations
 
+import groq
 import httpx
 from google.genai.errors import APIError, ClientError, ServerError
 
-try:
-    import groq
-
-    _GROQ_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = (
-        groq.APIConnectionError,
-        groq.APITimeoutError,
-        groq.RateLimitError,
-        groq.InternalServerError,
-    )
-except ImportError:
-    _GROQ_TRANSIENT_ERRORS = ()
-
 from app.core.constants import PERMANENT_AI_STATUS_CODES, TRANSIENT_AI_STATUS_CODES
 from app.core.exceptions import (
+    AIProviderTimeoutException,
+    AIRateLimitException,
     AIServiceException,
     TransientAIServiceException,
 )
@@ -56,6 +47,18 @@ def is_transient_ai_error(exc: BaseException | None) -> bool:
     if isinstance(exc, AIServiceException):
         return False
 
+    # Groq wraps every exception raised by HTTPX's send(), including local bugs.
+    if isinstance(exc, groq.APIConnectionError) and exc.__cause__ is not None:
+        exc = exc.__cause__
+        if not isinstance(exc, (TimeoutError, ConnectionError, httpx.TransportError)):
+            return False
+    if isinstance(exc, (httpx.LocalProtocolError, httpx.UnsupportedProtocol)):
+        return False
+
+    code = _extract_status_code(exc)
+    if code == 501 or code in PERMANENT_AI_STATUS_CODES:
+        return False
+
     # Network and timeout exceptions
     if isinstance(
         exc,
@@ -76,17 +79,12 @@ def is_transient_ai_error(exc: BaseException | None) -> bool:
     if isinstance(exc, ServerError):
         return True
 
-    # Groq transient errors
-    if _GROQ_TRANSIENT_ERRORS and isinstance(exc, _GROQ_TRANSIENT_ERRORS):
+    if isinstance(exc, (groq.APIConnectionError, groq.RateLimitError)):
         return True
 
     # Inspect extracted HTTP status codes
-    code = _extract_status_code(exc)
-    if code is not None:
-        if code in TRANSIENT_AI_STATUS_CODES or 500 <= code <= 599:
-            return True
-        if code in PERMANENT_AI_STATUS_CODES:
-            return False
+    if code is not None and (code in TRANSIENT_AI_STATUS_CODES or 500 <= code <= 599):
+        return True
 
     # Recursively unwrap nested causes or contexts
     cause = getattr(exc, "__cause__", None)
@@ -107,9 +105,16 @@ def classify_ai_exception(
     Wrap an underlying AI provider exception into either TransientAIServiceException
     (if transient) or AIServiceException (if permanent).
     """
-    if isinstance(exc, (TransientAIServiceException, AIServiceException)):
+    if isinstance(exc, AIServiceException):
         return exc
 
+    code = _extract_status_code(exc)
+    if code == 429:
+        return AIRateLimitException(transient_message)
+    if code == 408 or isinstance(
+        exc, (httpx.TimeoutException, groq.APITimeoutError, TimeoutError)
+    ):
+        return AIProviderTimeoutException(transient_message)
     if is_transient_ai_error(exc):
         return TransientAIServiceException(transient_message)
 

@@ -1,148 +1,45 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
-from collections.abc import Iterator
-from typing import Any, ClassVar, cast
+from collections.abc import Generator
+from threading import Lock
+from typing import Any, ClassVar, Literal
+from weakref import finalize
 
+import groq
+import httpx
+from groq.types.chat import ChatCompletionMessageParam
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_groq import ChatGroq
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
 from app.core.ai.classification import classify_ai_exception
+from app.core.ai.llm._bounded_stream import (
+    AnswerChunk,
+    ProviderLLMStream,
+    capture_stream_response,
+    register_stream_response,
+    stream_langchain_chunks,
+)
+from app.core.ai.llm._responses import (
+    extract_answer_text,
+    validate_request_budget,
+    validate_structured_answer,
+)
 from app.core.ai.llm.base import LLMProvider
 from app.core.ai.llm.models import (
     ChatMessage,
     LLMResponse,
     LLMStream,
-    LLMStreamCompletion,
-    LLMStreamDelta,
-    LLMStreamEvent,
     LLMUsage,
 )
 from app.core.config import settings
-from app.core.exceptions import AIServiceException
+from app.core.exceptions import AIServiceException, StructuredOutputException
 from app.db.models.enums import MessageRole
 
 logger = logging.getLogger(__name__)
-
-
-class _GroqLLMStream:
-    """Closable adapter from LangChain/Groq chunks to provider-neutral events."""
-
-    def __init__(
-        self,
-        *,
-        source: Iterator[Any],
-        model_name: str,
-        message_count: int,
-    ) -> None:
-        self._source = source
-        self._model_name = model_name
-        self._message_count = message_count
-        self._closed = False
-        self._iterator = self._events()
-
-    def __iter__(self) -> Iterator[LLMStreamEvent]:
-        return self
-
-    def __next__(self) -> LLMStreamEvent:
-        return next(self._iterator)
-
-    def close(self) -> None:
-        """Release the underlying vendor iterator exactly once."""
-        if self._closed:
-            return
-        self._closed = True
-        close = getattr(self._source, "close", None)
-        if callable(close):
-            close()
-
-    def _events(self) -> Iterator[LLMStreamEvent]:
-        combined_chunk: Any | None = None
-        captured_finish_reason: str | None = None
-        captured_usage: dict[str, Any] | None = None
-
-        try:
-            for chunk in self._source:
-                if self._closed:
-                    return
-
-                if combined_chunk is None:
-                    combined_chunk = chunk
-                else:
-                    with contextlib.suppress(TypeError, ValueError, AttributeError):
-                        combined_chunk = combined_chunk + chunk
-
-                chunk_metadata = getattr(chunk, "response_metadata", None)
-                if isinstance(chunk_metadata, dict):
-                    raw_reason = chunk_metadata.get("finish_reason")
-                    if raw_reason is not None:
-                        captured_finish_reason = str(raw_reason)
-
-                chunk_usage = getattr(chunk, "usage_metadata", None)
-                if isinstance(chunk_usage, dict):
-                    if captured_usage is None:
-                        captured_usage = dict(chunk_usage)
-                    else:
-                        captured_input = max(
-                            int(chunk_usage.get("input_tokens") or 0),
-                            int(captured_usage.get("input_tokens") or 0),
-                        )
-                        captured_output = max(
-                            int(chunk_usage.get("output_tokens") or 0),
-                            int(captured_usage.get("output_tokens") or 0),
-                        )
-                        captured_usage = {
-                            "input_tokens": captured_input,
-                            "output_tokens": captured_output,
-                            "total_tokens": captured_input + captured_output,
-                        }
-
-                content = GroqLLMProvider._extract_text(cast(Any, chunk.content))
-                if content:
-                    yield LLMStreamDelta(content=content)
-
-            final_finish_reason: str = "stop"
-            combined_metadata = getattr(combined_chunk, "response_metadata", None)
-            if (
-                isinstance(combined_metadata, dict)
-                and combined_metadata.get("finish_reason") is not None
-            ):
-                final_finish_reason = str(combined_metadata["finish_reason"])
-            elif captured_finish_reason is not None:
-                final_finish_reason = captured_finish_reason
-
-            final_usage = (
-                captured_usage
-                if isinstance(captured_usage, dict)
-                else getattr(combined_chunk, "usage_metadata", None)
-            )
-
-            yield LLMStreamCompletion(
-                model=self._model_name,
-                finish_reason=GroqLLMProvider._normalize_finish_reason(
-                    final_finish_reason
-                ),
-                usage=GroqLLMProvider._to_usage(final_usage),
-            )
-        except AIServiceException:
-            raise
-        except Exception as exc:
-            logger.exception(
-                "LLM stream failed",
-                extra={
-                    "model": self._model_name,
-                    "message_count": self._message_count,
-                },
-            )
-            raise classify_ai_exception(
-                exc,
-                transient_message="LLM stream temporarily unavailable",
-                permanent_message="LLM stream failed",
-            ) from exc
-        finally:
-            self.close()
 
 
 class GroqLLMProvider(LLMProvider):
@@ -176,19 +73,116 @@ class GroqLLMProvider(LLMProvider):
         timeout: float | None = None,
     ) -> None:
         self._model_name = model_name or settings.groq_chat_model
+        self._api_key = SecretStr(settings.groq_api_key)
+        self._temperature = (
+            settings.groq_chat_temperature if temperature is None else temperature
+        )
+        self._max_output_tokens = (
+            settings.groq_chat_max_output_tokens
+            if max_output_tokens is None
+            else max_output_tokens
+        )
+        self._bounded_client_lock = Lock()
+        self._bounded_sdk: groq.Groq | None = None
+        is_gpt_oss = self._model_name.startswith("openai/gpt-oss-")
+        # GPT-OSS uses a separate reasoning field and rejects reasoning_format.
+        self._include_reasoning = False if is_gpt_oss else groq.omit
+        self._reasoning_format: Literal["hidden"] | None = (
+            "hidden"
+            if self._model_name.startswith(("qwen/qwen3", "deepseek-r1"))
+            else None
+        )
 
-        self._client = ChatGroq(
-            model=self._model_name,
-            api_key=SecretStr(settings.groq_api_key),
-            temperature=(
-                settings.groq_chat_temperature if temperature is None else temperature
+        http_client = groq.DefaultHttpxClient(
+            event_hooks={"response": [register_stream_response]},
+        )
+        try:
+            self._client = ChatGroq(
+                model=self._model_name,
+                api_key=self._api_key,
+                temperature=self._temperature,
+                max_tokens=self._max_output_tokens,
+                reasoning_format=self._reasoning_format,
+                model_kwargs=({"include_reasoning": False} if is_gpt_oss else {}),
+                timeout=timeout,
+                http_client=http_client,
+            )
+        except BaseException:
+            http_client.close()
+            raise
+        finalize(self._client, http_client.close)
+
+    @property
+    def _bounded_client(self) -> groq.Groq:
+        with self._bounded_client_lock:
+            if self._bounded_sdk is not None:
+                return self._bounded_sdk
+
+            http_client = groq.DefaultHttpxClient(
+                follow_redirects=False,
+                event_hooks={"response": [register_stream_response]},
+            )
+            try:
+                client = groq.Groq(
+                    api_key=self._api_key.get_secret_value(),
+                    max_retries=0,
+                    http_client=http_client,
+                )
+            except BaseException:
+                http_client.close()
+                raise
+            finalize(client, http_client.close)
+            self._bounded_sdk = client
+            return client
+
+    def generate_structured[T: BaseModel](
+        self,
+        messages: list[ChatMessage],
+        schema: type[T],
+        *,
+        timeout_seconds: float,
+        max_output_tokens: int,
+    ) -> T:
+        validate_request_budget(timeout_seconds, max_output_tokens)
+        instructions: ChatCompletionMessageParam = {
+            "role": "system",
+            "content": (
+                "Return only a JSON object conforming to this JSON Schema. "
+                "Do not include Markdown or additional commentary.\n"
+                + json.dumps(schema.model_json_schema())
             ),
-            max_tokens=(
-                settings.groq_chat_max_output_tokens
-                if max_output_tokens is None
-                else max_output_tokens
-            ),
-            timeout=timeout,
+        }
+        try:
+            response = self._bounded_client.chat.completions.create(
+                model=self._model_name,
+                messages=[instructions, *self._to_groq_messages(messages)],
+                temperature=self._temperature,
+                max_completion_tokens=max_output_tokens,
+                timeout=timeout_seconds,
+                response_format={"type": "json_object"},
+                include_reasoning=self._include_reasoning,
+                reasoning_format=self._reasoning_format
+                if self._reasoning_format is not None
+                else groq.omit,
+                reasoning_effort="low"
+                if self._include_reasoning is False
+                else groq.omit,
+            )
+        except groq.BadRequestError as exc:
+            error = exc.body.get("error") if isinstance(exc.body, dict) else None
+            if isinstance(error, dict) and error.get("code") == "json_validate_failed":
+                raise StructuredOutputException(
+                    "Groq could not generate valid JSON"
+                ) from exc
+            raise classify_ai_exception(exc) from exc
+        except (groq.GroqError, httpx.RequestError, json.JSONDecodeError) as exc:
+            raise classify_ai_exception(exc) from exc
+
+        choice = response.choices[0] if response.choices else None
+        return validate_structured_answer(
+            schema,
+            extract_answer_text(choice.message.content) if choice else "",
+            self._normalize_finish_reason(choice.finish_reason) if choice else None,
         )
 
     def generate(self, messages: list[ChatMessage]) -> LLMResponse:
@@ -244,8 +238,17 @@ class GroqLLMProvider(LLMProvider):
         )
         return llm_response
 
-    def stream(self, messages: list[ChatMessage]) -> LLMStream:
+    def stream(
+        self, messages: list[ChatMessage], *, timeout_seconds: float | None = None
+    ) -> LLMStream:
         """Stream Groq output as normalized provider-neutral events."""
+        if timeout_seconds is not None:
+            validate_request_budget(timeout_seconds, self._max_output_tokens)
+            return ProviderLLMStream(
+                self._bounded_chunks(self._to_groq_messages(messages), timeout_seconds),
+                model=self._model_name,
+            )
+
         try:
             langchain_messages = self._to_langchain_messages(messages)
             source = self._client.stream(langchain_messages)
@@ -262,11 +265,70 @@ class GroqLLMProvider(LLMProvider):
                 permanent_message="Failed to start LLM stream",
             ) from exc
 
-        return _GroqLLMStream(
-            source=cast(Iterator[Any], source),
-            model_name=self._model_name,
+        return stream_langchain_chunks(
+            source,
+            model=self._model_name,
             message_count=len(messages),
+            normalize_finish_reason=self._normalize_finish_reason,
         )
+
+    def _bounded_chunks(
+        self, messages: list[ChatCompletionMessageParam], timeout_seconds: float
+    ) -> Generator[AnswerChunk, None, None]:
+        try:
+            with contextlib.ExitStack() as cleanup:
+                # The raw response may be open before the SDK returns its stream.
+                with capture_stream_response(cleanup):
+                    stream = self._bounded_client.chat.completions.create(
+                        model=self._model_name,
+                        messages=messages,
+                        temperature=self._temperature,
+                        max_completion_tokens=self._max_output_tokens,
+                        timeout=timeout_seconds,
+                        include_reasoning=self._include_reasoning,
+                        reasoning_format=self._reasoning_format
+                        if self._reasoning_format is not None
+                        else groq.omit,
+                        stream=True,
+                    )
+                for chunk in cleanup.enter_context(stream):
+                    choice = chunk.choices[0] if chunk.choices else None
+                    metadata = chunk.usage or (
+                        chunk.x_groq.usage if chunk.x_groq else None
+                    )
+                    usage = (
+                        LLMUsage(
+                            prompt_tokens=metadata.prompt_tokens,
+                            completion_tokens=metadata.completion_tokens,
+                            total_tokens=metadata.total_tokens,
+                        )
+                        if metadata is not None
+                        else None
+                    )
+                    answer = extract_answer_text(choice.delta.content) if choice else ""
+                    reason = (
+                        self._normalize_finish_reason(choice.finish_reason)
+                        if choice and choice.finish_reason is not None
+                        else None
+                    )
+                    yield answer, reason, usage
+        except (groq.GroqError, httpx.RequestError, json.JSONDecodeError) as exc:
+            raise classify_ai_exception(exc) from exc
+
+    @staticmethod
+    def _to_groq_messages(
+        messages: list[ChatMessage],
+    ) -> list[ChatCompletionMessageParam]:
+        converted: list[ChatCompletionMessageParam] = []
+        for message in messages:
+            match message.role:
+                case MessageRole.SYSTEM:
+                    converted.append({"role": "system", "content": message.content})
+                case MessageRole.USER:
+                    converted.append({"role": "user", "content": message.content})
+                case MessageRole.ASSISTANT:
+                    converted.append({"role": "assistant", "content": message.content})
+        return converted
 
     def _to_langchain_messages(self, messages: list[ChatMessage]) -> list[BaseMessage]:
         """Convert domain messages into LangChain messages."""
@@ -329,17 +391,4 @@ class GroqLLMProvider(LLMProvider):
         """Map vendor finish reasons onto the controlled stream vocabulary."""
         return cls._FINISH_REASON_MAP.get(finish_reason, "unknown")
 
-    @staticmethod
-    def _extract_text(content: str | list[str | dict[str, Any]]) -> str:
-        """Normalize LangChain content blocks into plain text."""
-        if isinstance(content, str):
-            return content
-        text_parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                text_parts.append(block)
-            elif isinstance(block, dict):
-                text = block.get("text")
-                if text is not None:
-                    text_parts.append(str(text))
-        return "".join(text_parts)
+    _extract_text = staticmethod(extract_answer_text)

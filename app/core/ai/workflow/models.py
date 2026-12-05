@@ -6,6 +6,8 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from pydantic import BaseModel
+
 from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.ai.llm.base import LLMProvider
 from app.core.config import Settings
@@ -17,6 +19,18 @@ class ChatEffort(StrEnum):
     FAST = "fast"
     BALANCED = "balanced"
     DEEP = "deep"
+
+
+class QueryPlanOutput(BaseModel):
+    """Proposed standalone retrieval queries, which may be empty."""
+
+    queries: list[str]
+
+
+class RefinementOutput(BaseModel):
+    """Optional query for one additional retrieval."""
+
+    query: str | None = None
 
 
 class WorkflowLifecycle(Protocol):
