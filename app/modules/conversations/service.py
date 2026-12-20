@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from sqlalchemy.orm import Session
 
@@ -296,6 +296,36 @@ class ConversationService:
             )
         )
         return after_position, before_position, snapshot_timestamp
+
+    def search_conversations(
+        self,
+        *,
+        user_id: UUID,
+        query: str,
+        page_size: int,
+        after: str | None = None,
+        before: str | None = None,
+    ) -> tuple[CursorPage[Conversation], UUID]:
+        query = query.strip()
+        if not query or "\x00" in query:
+            raise ValidationException("Invalid conversation search term")
+        # A cursor is valid only for this user's exact search.
+        scope_id = uuid5(user_id, query)
+        after_position, before_position, snapshot = self._decode_page_cursors(
+            resource=CursorResource.CONVERSATION_SEARCH,
+            scope_id=scope_id,
+            after=after,
+            before=before,
+        )
+        page = self._conversation_repository.search_titles(
+            user_id=user_id,
+            query=query,
+            page_size=page_size,
+            snapshot_timestamp=snapshot,
+            after=after_position,
+            before=before_position,
+        )
+        return page, scope_id
 
     def list_conversations_cursor(
         self,

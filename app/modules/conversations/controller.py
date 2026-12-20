@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from app.core.pagination import CursorResource
 from app.db.models.enums import FeedbackRating, MessageRole
 from app.modules.conversations import mapper
 from app.modules.conversations.schemas import (
@@ -114,6 +115,30 @@ class ConversationController:
 
         return mapper.to_message_list_response(messages, feedback_map=feedback_map)
 
+    def search_conversations(
+        self,
+        *,
+        user_id: UUID,
+        query: str,
+        page_size: int,
+        after: str | None = None,
+        before: str | None = None,
+    ) -> ConversationCursorPageResponse:
+        page, scope_id = self._conversation_service.search_conversations(
+            user_id=user_id,
+            query=query,
+            page_size=page_size,
+            after=after,
+            before=before,
+        )
+        return mapper.to_conversation_cursor_page_response(
+            page=page,
+            page_size=page_size,
+            scope_id=scope_id,
+            resource=CursorResource.CONVERSATION_SEARCH,
+            cursor_codec=self._conversation_service.cursor_codec,
+        )
+
     def list_conversations_cursor(
         self,
         *,
@@ -133,7 +158,7 @@ class ConversationController:
         return mapper.to_conversation_cursor_page_response(
             page=page,
             page_size=page_size,
-            knowledge_base_id=knowledge_base_id,
+            scope_id=knowledge_base_id,
             cursor_codec=self._conversation_service.cursor_codec,
         )
 

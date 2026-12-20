@@ -81,6 +81,12 @@ class Conversation(UUIDMixin, TimestampMixin, Base):
             "user_id",
         ),
         Index(
+            "ix_conversations_user_created_at_id_desc",
+            "user_id",
+            text("created_at DESC"),
+            text("id DESC"),
+        ),
+        Index(
             "ix_conversations_project_id",
             "project_id",
         ),

@@ -7,7 +7,12 @@ from sqlalchemy import Table, create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app.core.exceptions import ValidationException
-from app.core.pagination import CursorCodec, CursorResource, InvalidCursorError
+from app.core.pagination import (
+    CursorCodec,
+    CursorPosition,
+    CursorResource,
+    InvalidCursorError,
+)
 from app.db.base import Base
 from app.db.models import (
     Conversation,
@@ -140,16 +145,6 @@ def test_message_keyset_pagination_is_newest_first_and_stable():
         conversation_id=conversation.id,
         page_size=2,
         snapshot_timestamp=snapshot_timestamp,
-        after=type(first_page.items[0])  # placate type checkers via position below
-        and None,
-    )
-    # rebuild using CursorPosition from codec path
-    from app.core.pagination import CursorPosition
-
-    second_page = repository.list_page_by_conversation(
-        conversation_id=conversation.id,
-        page_size=2,
-        snapshot_timestamp=snapshot_timestamp,
         after=CursorPosition(
             created_at=after.created_at,
             entity_id=after.id,
@@ -190,6 +185,54 @@ def test_message_keyset_pagination_is_newest_first_and_stable():
 
     session.close()
     engine.dispose()
+
+
+def test_message_cursor_breaks_timestamp_ties_in_both_directions():
+    engine, session = _sqlite_session()
+    conversation_id = uuid4()
+    snapshot = datetime(2026, 1, 1, tzinfo=UTC)
+    ids = sorted(uuid4() for _ in range(5))
+    try:
+        session.add_all(
+            Message(
+                id=message_id,
+                conversation_id=conversation_id,
+                role=MessageRole.USER,
+                content="same timestamp",
+                created_at=snapshot,
+            )
+            for message_id in ids
+        )
+        session.add(
+            Message(
+                conversation_id=conversation_id,
+                role=MessageRole.USER,
+                content="outside snapshot",
+                created_at=snapshot + timedelta(seconds=1),
+            )
+        )
+        session.commit()
+        repo = MessageRepository(db=session)
+        cursor = CursorPosition(
+            created_at=snapshot, entity_id=ids[2], snapshot_timestamp=snapshot
+        )
+        older = repo.list_page_by_conversation(
+            conversation_id=conversation_id,
+            page_size=3,
+            snapshot_timestamp=snapshot,
+            after=cursor,
+        )
+        newer = repo.list_page_by_conversation(
+            conversation_id=conversation_id,
+            page_size=3,
+            snapshot_timestamp=snapshot,
+            before=cursor,
+        )
+        assert [m.id for m in older.items] == [ids[1], ids[0]]
+        assert [m.id for m in newer.items] == [ids[4], ids[3]]
+    finally:
+        session.close()
+        engine.dispose()
 
 
 def test_conversation_keyset_pagination_scopes_to_knowledge_base():

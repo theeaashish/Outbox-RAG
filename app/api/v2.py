@@ -19,6 +19,30 @@ api_v2_router.include_router(feedback_v2_router)
 
 
 @api_v2_router.get(
+    "/conversations/search",
+    response_model=ConversationCursorPageResponse,
+    tags=["Conversations"],
+)
+def search_conversations(
+    *,
+    controller: ConversationControllerDep,
+    current_user: CurrentUser,
+    q: str = Query(min_length=1, max_length=120),
+    page_size: int = Query(10, ge=1, le=100),
+    after: str | None = Query(default=None),
+    before: str | None = Query(default=None),
+) -> ConversationCursorPageResponse:
+    """Search the current user's chat titles across projects, newest first."""
+    return controller.search_conversations(
+        user_id=current_user.id,
+        query=q,
+        page_size=page_size,
+        after=after,
+        before=before,
+    )
+
+
+@api_v2_router.get(
     "/knowledge-bases/{knowledge_base_id}/conversations",
     response_model=ConversationCursorPageResponse,
     tags=["Conversations"],
