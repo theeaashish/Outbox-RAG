@@ -1,6 +1,7 @@
 import json
 from enum import StrEnum
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -117,7 +118,24 @@ class Settings(BaseSettings):
 
     # logging
 
-    log_level: str = Field(default="INFO")
+    log_level: str = "INFO"
+    log_timezone: str = "Asia/Kolkata"
+    log_format: Literal["pretty", "plain", "json"] = "pretty"
+    log_color_enabled: bool = True
+    log_file_enabled: bool = True
+    log_directory: str = "logs"
+    log_max_file_size_mb: int = Field(default=50, ge=1)
+    log_retention_days: int = Field(default=14, ge=1)
+    log_error_retention_days: int = Field(default=30, ge=1)
+    log_compression_enabled: bool = True
+    log_show_traceback: bool = True
+    log_show_source: bool = False
+    log_requests_enabled: bool = True
+    log_slow_query_ms: int = Field(default=500, ge=1)
+    log_slow_request_ms: int = Field(default=2000, ge=1)
+    log_slow_retrieval_ms: int = Field(default=1000, ge=1)
+    log_slow_embedding_ms: int = Field(default=5000, ge=1)
+    log_slow_first_token_ms: int = Field(default=3000, ge=1)
 
     model_config = SettingsConfigDict(
         env_file=".env", env_file_encoding="utf-8", extra="ignore"

@@ -1,6 +1,7 @@
+import logging
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.router import api_router
@@ -8,19 +9,29 @@ from app.api.v2 import api_v2_router
 from app.core.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
+from app.core.logging.middleware import LoggedAPI, log_request_start
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """Application lifecycle"""
 
-    # Startup logic - configure logging
     configure_logging()
-    yield
-    # shutdown logic
+    logger.info("API started", extra={"phase": "success"})
+    try:
+        yield
+    finally:
+        logger.info("API stopped")
 
 
-app = FastAPI(title=settings.app_name, debug=settings.app_debug, lifespan=lifespan)
+app = LoggedAPI(
+    dependencies=[Depends(log_request_start)],
+    title=settings.app_name,
+    debug=settings.app_debug,
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -28,6 +39,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID", "X-Flow-ID"],
 )
 
 register_exception_handlers(app)

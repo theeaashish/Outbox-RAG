@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import Generator
 from threading import Lock
+from time import perf_counter
 from typing import Any, ClassVar, Literal
 from weakref import finalize
 
@@ -151,6 +152,14 @@ class GroqLLMProvider(LLMProvider):
         max_output_tokens: int,
         lifecycle: ProviderRequestLifecycle | None = None,
     ) -> T:
+        """Generate and validate a structured JSON response within a deadline."""
+
+        logger.info(
+            "Generating structured response",
+            extra={"phase": "start", "model": self._model_name},
+        )
+        started = perf_counter()
+
         validate_request_budget(timeout_seconds, max_output_tokens)
         instructions: ChatCompletionMessageParam = {
             "role": "system",
@@ -160,6 +169,7 @@ class GroqLLMProvider(LLMProvider):
                 + json.dumps(schema.model_json_schema())
             ),
         }
+
         try:
             with ProviderRequestDeadline(timeout_seconds).activate(lifecycle):
                 response = self._bounded_client.chat.completions.create(
@@ -179,23 +189,74 @@ class GroqLLMProvider(LLMProvider):
                 )
         except groq.BadRequestError as exc:
             error = exc.body.get("error") if isinstance(exc.body, dict) else None
+
             if isinstance(error, dict) and error.get("code") == "json_validate_failed":
+                logger.warning(
+                    "Structured LLM request returned invalid JSON",
+                    extra={
+                        "model": self._model_name,
+                        "error_code": "json_validate_failed",
+                        "duration_ms": round((perf_counter() - started) * 1000, 2),
+                    },
+                )
                 raise StructuredOutputException(
                     "Groq could not generate valid JSON"
                 ) from exc
-            raise classify_ai_exception(exc) from exc
+
+            classified = classify_ai_exception(exc)
+
+            logger.warning(
+                "Structured LLM request failed",
+                extra={
+                    "model": self._model_name,
+                    "error_type": type(exc).__name__,
+                    "is_transient": classified.status_code >= 500,
+                    "duration_ms": round((perf_counter() - started) * 1000, 2),
+                },
+            )
+            raise classified from exc
         except (groq.GroqError, httpx.RequestError, json.JSONDecodeError) as exc:
-            raise classify_ai_exception(exc) from exc
+            classified = classify_ai_exception(exc)
+
+            logger.warning(
+                "Structured LLM request failed",
+                extra={
+                    "model": self._model_name,
+                    "error_type": type(exc).__name__,
+                    "is_transient": classified.status_code >= 500,
+                    "duration_ms": round((perf_counter() - started) * 1000, 2),
+                },
+            )
+            raise classified from exc
 
         choice = response.choices[0] if response.choices else None
-        return validate_structured_answer(
+        finish_reason = (
+            self._normalize_finish_reason(choice.finish_reason) if choice else None
+        )
+        result = validate_structured_answer(
             schema,
             extract_answer_text(choice.message.content) if choice else "",
-            self._normalize_finish_reason(choice.finish_reason) if choice else None,
+            finish_reason,
         )
+
+        logger.info(
+            "Structured response generated",
+            extra={
+                "phase": "success",
+                "model": self._model_name,
+                "finish_reason": finish_reason,
+                "duration_ms": round((perf_counter() - started) * 1000, 2),
+            },
+        )
+
+        return result
 
     def generate(self, messages: list[ChatMessage]) -> LLMResponse:
         """Generate an assistant response."""
+        logger.info(
+            "Generating response", extra={"phase": "start", "model": self._model_name}
+        )
+        started = perf_counter()
         try:
             langchain_messages = self._to_langchain_messages(messages)
             response = self._client.invoke(langchain_messages)
@@ -243,7 +304,11 @@ class GroqLLMProvider(LLMProvider):
 
         logger.info(
             "LLM response generated",
-            extra=self._response_log_extra(llm_response, len(messages)),
+            extra={
+                **self._response_log_extra(llm_response, len(messages)),
+                "phase": "success",
+                "duration_ms": round((perf_counter() - started) * 1000, 2),
+            },
         )
         return llm_response
 
@@ -251,6 +316,9 @@ class GroqLLMProvider(LLMProvider):
         self, messages: list[ChatMessage], *, timeout_seconds: float | None = None
     ) -> LLMStream:
         """Stream Groq output as normalized provider-neutral events."""
+        logger.info(
+            "Streaming response", extra={"phase": "start", "model": self._model_name}
+        )
         if timeout_seconds is not None:
             validate_request_budget(timeout_seconds, self._max_output_tokens)
             return ProviderLLMStream(
@@ -324,8 +392,23 @@ class GroqLLMProvider(LLMProvider):
                     yield answer, reason, usage
         except (groq.GroqError, httpx.RequestError, json.JSONDecodeError) as exc:
             if isinstance(exc.__cause__, ProviderRequestCancelled):
+                logger.debug(
+                    "Bounded LLM stream cancelled",
+                    extra={"model": self._model_name},
+                )
                 raise exc.__cause__
-            raise classify_ai_exception(exc) from exc
+
+            classified = classify_ai_exception(exc)
+
+            logger.error(
+                "Bounded LLM stream failed",
+                extra={
+                    "model": self._model_name,
+                    "error_type": type(exc).__name__,
+                    "is_transient": classified.status_code >= 500,
+                },
+            )
+            raise classified from exc
 
     @staticmethod
     def _to_groq_messages(

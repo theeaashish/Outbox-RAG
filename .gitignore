@@ -19,3 +19,8 @@ htmlcov/
 
 # Celery
 celerybeat-schedule*
+
+# Application logs
+/logs/
+*.log
+*.log.gz

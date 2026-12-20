@@ -17,6 +17,7 @@ x-backend: &backend
     CURSOR_SIGNING_KEY: ${CURSOR_SIGNING_KEY:?Set a production cursor signing key}
     REDIS_URL: redis://redis:6379/0
     SESSION_COOKIE_SECURE: ${SESSION_COOKIE_SECURE:-true}
+    LOG_DIRECTORY: /var/lib/basic-rag/logs
     UPLOAD_DIRECTORY: /var/lib/basic-rag/uploads
   depends_on:
     redis:
@@ -35,6 +36,7 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
+      - logs:/var/lib/basic-rag/logs
       - uploads:/var/lib/basic-rag/uploads
     healthcheck:
       test: [CMD, python, -c, 'from urllib.request import urlopen; urlopen("http://127.0.0.1:8000/health", timeout=3).close()']
@@ -55,6 +57,7 @@ services:
       - --concurrency=1
       - --loglevel=${LOG_LEVEL:-INFO}
     volumes:
+      - logs:/var/lib/basic-rag/logs
       - uploads:/var/lib/basic-rag/uploads
     # Allow Celery's warm shutdown to drain document ingestion.
     stop_grace_period: 16m
@@ -71,6 +74,7 @@ services:
       - --schedule=/var/lib/celery/celerybeat-schedule
       - --loglevel=${LOG_LEVEL:-INFO}
     volumes:
+      - logs:/var/lib/basic-rag/logs
       - beat-data:/var/lib/celery
     stop_grace_period: 30s
 
@@ -95,6 +99,7 @@ networks:
     internal: true
 
 volumes:
+  logs:
   redis-data:
   beat-data:
   uploads:

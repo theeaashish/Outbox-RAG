@@ -155,6 +155,7 @@ class ConversationService:
         logger.info(
             "Conversation created",
             extra={
+                "phase": "success",
                 "conversation_id": str(conversation.id),
                 "knowledge_base_id": str(knowledge_base.id),
             },
@@ -195,6 +196,17 @@ class ConversationService:
             raise
 
         self._conversation_repository.refresh(conversation)
+
+        logger.info(
+            "Conversation created",
+            extra={
+                "phase": "success",
+                "conversation_id": str(conversation.id),
+                "project_id": str(project.id),
+                "knowledge_base_id": str(knowledge_base.id),
+            },
+        )
+
         return conversation
 
     def get_conversation(
@@ -448,6 +460,17 @@ class ConversationService:
                 rating=rating,
             )
             self._db.commit()
+
+            logger.info(
+                "Message feedback saved",
+                extra={
+                    "phase": "success",
+                    "user_id": str(user_id),
+                    "message_id": str(message_id),
+                    "status": rating.value,
+                },
+            )
+
             return feedback
         except Exception:
             self._db.rollback()
@@ -471,6 +494,15 @@ class ConversationService:
                 user_id=user_id,
             )
             self._db.commit()
+
+            logger.info(
+                "Message feedback deleted",
+                extra={
+                    "phase": "success",
+                    "user_id": str(user_id),
+                    "message_id": str(message_id),
+                },
+            )
         except Exception:
             self._db.rollback()
             raise
@@ -498,6 +530,7 @@ class ConversationService:
         logger.info(
             "Conversation deleted",
             extra={
+                "phase": "success",
                 "conversation_id": str(conversation.id),
                 "knowledge_base_id": str(conversation.knowledge_base_id),
             },

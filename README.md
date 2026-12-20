@@ -546,6 +546,27 @@ uv run celery -A app.worker.celery_app:celery_app beat \
   --loglevel=INFO
 ```
 
+### Reading the logs
+
+The API and Celery use the same logging settings. Restart each process after changing `.env`. Defaults are listed in [the example environment](.env.example).
+
+- Each terminal event occupies one log line, starting with the first eight characters of the request ID, then the date and 12-hour Mumbai time, severity, component, message and details. `→` starts a step, `✓` marks success, `⚠` flags a warning and `✗` marks an error. Color is automatic on interactive terminals. Set `NO_COLOR` or `LOG_COLOR_ENABLED=false` to disable it.
+- `LOG_LEVEL=INFO` shows request outcomes, retrieval results, model and embedding timings, and ingestion progress. `DEBUG` adds implementation details, source locations, database timings and health checks. Use `LOG_FORMAT=plain` or `json` to change console output.
+- Every HTTP response has a server-generated `X-Request-ID`. Use `X-Flow-ID` to follow work through the outbox, Celery and retries. The flow defaults to the request ID. For direct uploads it becomes the document UUID once assigned and stays the same across refresh and completion requests. Scheduled jobs use their task ID.
+- Files contain full IDs and dates without colors. `logs/app.log` covers the API, `logs/worker.log` covers workers and Beat, and `logs/error.log` collects errors from both. Tracebacks include exception types and stack locations. Keep secrets, prompts and document text out of log messages and only add reviewed metadata fields to the allowlist.
+- On the first write after midnight IST or before exceeding 50 MB, the writer rotates the file into `logs/archive/` and compresses it. Archive retention defaults to 14 days, or 30 for errors. Docker Compose mounts a persistent `logs` volume at `/var/lib/basic-rag/logs`.
+
+```bash
+# Follow errors across rotations
+tail -F logs/error.log
+
+# Search active and archived files for an ID from a response header
+rg -z --no-ignore -F 'paste-uuid-here' logs/
+
+# Follow API logs inside Compose
+docker compose exec api tail -F /var/lib/basic-rag/logs/app.log
+```
+
 ### Step 4: Quality Gates & Test Suite
 
 ```bash

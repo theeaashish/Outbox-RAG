@@ -6,6 +6,7 @@ from collections.abc import Generator
 from itertools import chain
 from json import JSONDecodeError
 from threading import Lock
+from time import perf_counter
 from typing import Any, ClassVar
 
 import httpx
@@ -163,6 +164,14 @@ class GeminiLLMProvider(LLMProvider):
         max_output_tokens: int,
         lifecycle: ProviderRequestLifecycle | None = None,
     ) -> T:
+        """Generate and validate a structured JSON response within a deadline."""
+
+        logger.info(
+            "Generating structured response",
+            extra={"phase": "start", "model": self._model_name},
+        )
+        started = perf_counter()
+
         contents, config = self._bounded_request(
             messages, timeout_seconds, max_output_tokens
         )
@@ -182,15 +191,41 @@ class GeminiLLMProvider(LLMProvider):
             JSONDecodeError,
             UnknownApiResponseError,
         ) as exc:
-            raise classify_ai_exception(exc) from exc
+            classified = classify_ai_exception(exc)
+
+            logger.warning(
+                "Structured LLM request failed",
+                extra={
+                    "model": self._model_name,
+                    "error_type": type(exc).__name__,
+                    "is_transient": classified.status_code >= 500,
+                    "duration_ms": round((perf_counter() - started) * 1000, 2),
+                },
+            )
+            raise classified from exc
 
         answer, finish_reason, _ = self._answer_chunk(response)
+        result = validate_structured_answer(schema, answer, finish_reason)
 
-        return validate_structured_answer(schema, answer, finish_reason)
+        logger.info(
+            "Structured response generated",
+            extra={
+                "phase": "success",
+                "model": self._model_name,
+                "finish_reason": finish_reason,
+                "duration_ms": round((perf_counter() - started) * 1000, 2),
+            },
+        )
+
+        return result
 
     def generate(self, messages: list[ChatMessage]) -> LLMResponse:
         """Generate an assistant response."""
 
+        logger.info(
+            "Generating response", extra={"phase": "start", "model": self._model_name}
+        )
+        started = perf_counter()
         try:
             langchain_messages = self._to_langchain_messages(messages)
 
@@ -241,7 +276,11 @@ class GeminiLLMProvider(LLMProvider):
 
         logger.info(
             "LLM response generated",
-            extra=self._response_log_extra(llm_response, len(messages)),
+            extra={
+                **self._response_log_extra(llm_response, len(messages)),
+                "phase": "success",
+                "duration_ms": round((perf_counter() - started) * 1000, 2),
+            },
         )
 
         return llm_response
@@ -251,6 +290,9 @@ class GeminiLLMProvider(LLMProvider):
     ) -> LLMStream:
         """Stream Gemini output as normalized provider-neutral events."""
 
+        logger.info(
+            "Streaming response", extra={"phase": "start", "model": self._model_name}
+        )
         if timeout_seconds is not None:
             contents, config = self._bounded_request(
                 messages, timeout_seconds, self._max_output_tokens
@@ -310,7 +352,17 @@ class GeminiLLMProvider(LLMProvider):
             JSONDecodeError,
             UnknownApiResponseError,
         ) as exc:
-            raise classify_ai_exception(exc) from exc
+            classified = classify_ai_exception(exc)
+
+            logger.error(
+                "Bounded LLM stream failed",
+                extra={
+                    "model": self._model_name,
+                    "error_type": type(exc).__name__,
+                    "is_transient": classified.status_code >= 500,
+                },
+            )
+            raise classified from exc
 
     def _answer_chunk(self, response: types.GenerateContentResponse) -> AnswerChunk:
         candidate = response.candidates[0] if response.candidates else None

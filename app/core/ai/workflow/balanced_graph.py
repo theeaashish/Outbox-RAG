@@ -1,5 +1,6 @@
 """Standalone synchronous Balanced graph. All I/O uses the caller's run context."""
 
+import logging
 from asyncio import CancelledError
 from collections.abc import Generator
 from time import monotonic
@@ -35,6 +36,8 @@ from app.core.exceptions import (
     TransientDatabaseException,
 )
 from app.db.models.enums import MessageRole
+
+logger = logging.getLogger(__name__)
 
 
 def _emit(event: WorkflowCustomEvent) -> None:
@@ -124,6 +127,11 @@ def plan_query(
     queries: list[str] = []
     outcome: PlannerOutcome
 
+    logger.info(
+        "Planning retrieval queries",
+        extra={"phase": "start", "limit": limit},
+    )
+
     try:
         plan = deps.llm_provider.generate_structured(
             messages,
@@ -149,8 +157,27 @@ def plan_query(
     finally:
         deps.deadline.require_remaining(deps.lifecycle)
 
+    elapsed_ms = round((monotonic() - started) * 1000, 2)
+
     if not queries:
         queries = [state["user_query"]]
+        logger.warning(
+            "Query planner fell back to user query",
+            extra={
+                "status": outcome,
+                "duration_ms": elapsed_ms,
+                "result_count": len(queries),
+            },
+        )
+    else:
+        logger.info(
+            "Retrieval queries planned",
+            extra={
+                "phase": "success",
+                "duration_ms": elapsed_ms,
+                "result_count": len(queries),
+            },
+        )
 
     summary = (
         "Searching your knowledge base with one focused query."
@@ -176,6 +203,7 @@ def _search(
     """Execute one detached source search and emit matching tool-call events."""
 
     call_id = str(uuid4())
+    started = monotonic()
 
     _emit(
         {
@@ -215,15 +243,36 @@ def _search(
             }
         )
 
-        if isinstance(
+        elapsed_ms = round((monotonic() - started) * 1000, 2)
+        transient = isinstance(
             exc, (TransientAIServiceException, TransientDatabaseException, TimeoutError)
-        ):
+        )
+
+        if transient:
+            logger.warning(
+                "Planned knowledge base search failed; skipping query",
+                extra={
+                    "error_type": type(exc).__name__,
+                    "is_transient": True,
+                    "duration_ms": elapsed_ms,
+                },
+            )
             return None
 
+        logger.error(
+            "Planned knowledge base search failed unexpectedly",
+            extra={
+                "error_type": type(exc).__name__,
+                "is_transient": False,
+                "duration_ms": elapsed_ms,
+            },
+            exc_info=exc,
+        )
         raise
 
     deps.deadline.require_remaining(deps.lifecycle)
 
+    elapsed_ms = round((monotonic() - started) * 1000, 2)
     titles = list(dict.fromkeys(hit.document_title for hit in hits))[:5]
     _emit(
         {
@@ -231,6 +280,11 @@ def _search(
             "tool_call_id": call_id,
             "result": {"status": "ok", "matches": len(hits), "documents": titles},
         }
+    )
+
+    logger.debug(
+        "Planned knowledge base search completed",
+        extra={"result_count": len(hits), "duration_ms": elapsed_ms},
     )
 
     return hits
@@ -260,7 +314,13 @@ def retrieve_sources(
             succeeded += 1
             hits.extend(result)
 
+    elapsed_ms = round((monotonic() - started) * 1000, 2)
+
     if not succeeded:
+        logger.error(
+            "All planned knowledge base searches failed",
+            extra={"count": len(searched), "duration_ms": elapsed_ms},
+        )
         raise TransientAIServiceException("All knowledge-base searches failed")
 
     ranked = sorted(
@@ -268,6 +328,27 @@ def retrieve_sources(
         key=lambda hit: (-hit.similarity, hit.document_id, hit.chunk_index),
     )
     failed = len(searched) - succeeded
+
+    if failed:
+        logger.warning(
+            "Some planned knowledge base searches failed",
+            extra={
+                "count": len(searched),
+                "error_count": failed,
+                "result_count": len(ranked),
+                "duration_ms": elapsed_ms,
+            },
+        )
+    else:
+        logger.info(
+            "Balanced retrieval completed",
+            extra={
+                "phase": "success",
+                "count": len(searched),
+                "result_count": len(ranked),
+                "duration_ms": elapsed_ms,
+            },
+        )
 
     _emit({"kind": "step_finished", "step_name": "retrieving"})
 
@@ -337,6 +418,10 @@ def synthesize(
     )
 
     if not context.has_evidence:
+        logger.info(
+            "No matching sources found; synthesizing answer without citations",
+            extra={"context_count": 0},
+        )
         messages[0] = ChatMessage(
             MessageRole.SYSTEM,
             messages[0].content
@@ -347,7 +432,22 @@ def synthesize(
     _emit({"kind": "citations", "context": context})
     _emit({"kind": "step_started", "step_name": "synthesizing"})
 
+    started = monotonic()
+    logger.info(
+        "Synthesizing grounded answer",
+        extra={"phase": "start", "context_count": len(context.chunks)},
+    )
+
     completion = _stream_answer(messages, deps)
+
+    logger.info(
+        "Answer synthesis completed",
+        extra={
+            "phase": "success",
+            "finish_reason": completion.finish_reason,
+            "duration_ms": round((monotonic() - started) * 1000, 2),
+        },
+    )
 
     _emit({"kind": "step_finished", "step_name": "synthesizing"})
     _emit({"kind": "completion", "completion": completion})
@@ -397,12 +497,19 @@ def run_balanced_graph(
 
         deps.deadline.require_remaining(deps.lifecycle)
     except NodeCancelledError as exc:
+        logger.warning(
+            "Balanced workflow cancelled during execution",
+            extra={"error_type": type(exc).__name__},
+        )
+
         # LangGraph wraps cancellation raised inside a synchronous node.
         if isinstance(exc.__cause__, CancelledError):
             raise exc.__cause__ from None
 
         raise
     except GeneratorExit:
+        logger.debug("Balanced workflow stream closed early by caller")
+
         # Interrupt a pending provider read before LangGraph joins its worker.
         deps.lifecycle.request_cancel()
         raise

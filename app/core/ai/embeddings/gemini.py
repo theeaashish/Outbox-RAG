@@ -4,6 +4,7 @@ import logging
 import math
 from collections.abc import Sequence
 from threading import Lock
+from time import perf_counter
 from typing import Any
 
 from google import genai
@@ -110,6 +111,23 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
             raise AIServiceException("Provider must return one query embedding")
         return self._validate_vector(response.embeddings[0].values)
 
+    def _log_completion(self, started: float, count: int) -> None:
+        """Log embedding completion duration and escalate to WARNING when slow."""
+
+        duration = round((perf_counter() - started) * 1000, 2)
+        slow = duration >= settings.log_slow_embedding_ms
+
+        logger.log(
+            logging.WARNING if slow else logging.INFO,
+            "Embeddings generated slowly" if slow else "Embeddings generated",
+            extra={
+                "phase": "success",
+                "model": self._model_name,
+                "count": count,
+                "duration_ms": duration,
+            },
+        )
+
     def embed_query(
         self, text: str, *, timeout_seconds: float | None = None
     ) -> list[float]:
@@ -118,6 +136,12 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
             raise ValidationException("Query text must be a string")
         if not text.strip():
             raise ValidationException("Query text cannot be empty")
+
+        logger.info(
+            "Generating embeddings",
+            extra={"phase": "start", "model": self._model_name, "count": 1},
+        )
+        started = perf_counter()
 
         try:
             if timeout_seconds is None:
@@ -137,10 +161,7 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
                 permanent_message="Embedding generation failed",
             ) from exc
 
-        logger.info(
-            "Embedding generated",
-            extra={"model": self._model_name, "count": 1},
-        )
+        self._log_completion(started, 1)
         return result
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
@@ -160,6 +181,16 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
                 raise ValidationException(f"Document at index {idx} cannot be empty")
 
         text_list = list(texts)
+
+        logger.info(
+            "Generating embeddings",
+            extra={
+                "phase": "start",
+                "model": self._model_name,
+                "count": len(text_list),
+            },
+        )
+        started = perf_counter()
 
         try:
             raw_embeddings = self._embeddings.embed_documents(text_list)
@@ -192,8 +223,5 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
                 permanent_message="Embedding generation failed",
             ) from exc
 
-        logger.info(
-            "Embeddings generated",
-            extra={"model": self._model_name, "count": len(text_list)},
-        )
+        self._log_completion(started, len(text_list))
         return result

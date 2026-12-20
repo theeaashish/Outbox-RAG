@@ -92,15 +92,11 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
 
         if error_code == "NoSuchBucket":
             logger.error(
-                "S3 %s: configured bucket not found key=%s request_id=%s",
-                operation,
-                key,
-                request_id,
+                "S3: configured bucket not found",
                 extra={
                     "operation": operation,
-                    "key": key,
                     "error_code": error_code,
-                    "request_id": request_id,
+                    "s3_request_id": request_id,
                 },
             )
             raise StorageException(
@@ -109,21 +105,12 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
 
         if status_code == 404 or error_code in {"404", "NoSuchKey", "NotFound"}:
             logger.warning(
-                (
-                    "S3 %s: object not found "
-                    "key=%s status_code=%s error_code=%s request_id=%s"
-                ),
-                operation,
-                key,
-                status_code,
-                error_code,
-                request_id,
+                "S3: object not found",
                 extra={
                     "operation": operation,
-                    "key": key,
                     "status_code": status_code,
                     "error_code": error_code,
-                    "request_id": request_id,
+                    "s3_request_id": request_id,
                 },
             )
             raise ResourceNotFoundException("Stored object not found") from exc
@@ -137,41 +124,23 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
             "ThrottlingException",
         }:
             logger.warning(
-                (
-                    "S3 %s: temporary failure "
-                    "key=%s status_code=%s error_code=%s request_id=%s"
-                ),
-                operation,
-                key,
-                status_code,
-                error_code,
-                request_id,
+                "S3: temporary failure",
                 extra={
                     "operation": operation,
-                    "key": key,
                     "status_code": status_code,
                     "error_code": error_code,
-                    "request_id": request_id,
+                    "s3_request_id": request_id,
                 },
             )
             raise TransientStorageException(transient_message) from exc
 
         logger.error(
-            (
-                "S3 %s: storage request failed "
-                "key=%s status_code=%s error_code=%s request_id=%s"
-            ),
-            operation,
-            key,
-            status_code,
-            error_code,
-            request_id,
+            "S3: storage request failed",
             extra={
                 "operation": operation,
-                "key": key,
                 "status_code": status_code,
                 "error_code": error_code,
-                "request_id": request_id,
+                "s3_request_id": request_id,
             },
         )
         raise StorageException(failure_message) from exc
@@ -189,13 +158,9 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
         error_type = type(exc).__name__
 
         logger.warning(
-            "S3 %s: transient failure key=%s error_type=%s",
-            operation,
-            key,
-            error_type,
+            "S3: transient failure",
             extra={
                 "operation": operation,
-                "key": key,
                 "error_type": error_type,
             },
         )
@@ -215,13 +180,9 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
         error_type = type(exc).__name__
 
         logger.error(
-            "S3 %s: storage client failure key=%s error_type=%s",
-            operation,
-            key,
-            error_type,
+            "S3: storage client failure",
             extra={
                 "operation": operation,
-                "key": key,
                 "error_type": error_type,
             },
         )
@@ -325,15 +286,9 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
                     body.close()
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        (
-                            "S3 GetObject: failed to close response body "
-                            "key=%s error_type=%s"
-                        ),
-                        key,
-                        type(exc).__name__,
+                        "S3: failed to close response body",
                         extra={
                             "operation": "get_object",
-                            "key": key,
                             "error_type": type(exc).__name__,
                         },
                     )
@@ -385,15 +340,9 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
                     body.close()
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        (
-                            "S3 GetObject: failed to close response body "
-                            "key=%s error_type=%s"
-                        ),
-                        key,
-                        type(exc).__name__,
+                        "S3: failed to close response body",
                         extra={
                             "operation": "get_object",
-                            "key": key,
                             "error_type": type(exc).__name__,
                         },
                     )
@@ -540,23 +489,11 @@ class S3ObjectStorage(StorageService, PresignedUrlService):
                     errors = response.get("Errors") or []
                     if errors:
                         error_codes = [error.get("Code") for error in errors]
-                        sample_keys = [error.get("Key") for error in errors[:5]]
                         logger.error(
-                            (
-                                "S3 delete_prefix: batch deletion reported failures "
-                                "prefix=%s error_count=%s error_codes=%s "
-                                "sample_keys=%s"
-                            ),
-                            prefix,
-                            len(errors),
-                            error_codes[:5],
-                            sample_keys,
+                            "S3: batch deletion reported failures",
                             extra={
                                 "operation": "delete_prefix",
-                                "key": prefix,
                                 "error_count": len(errors),
-                                "error_codes": error_codes[:5],
-                                "sample_keys": sample_keys,
                             },
                         )
                         if any(

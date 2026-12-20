@@ -172,6 +172,10 @@ class ConversationTitleGenerator:
             if sanitized:
                 return sanitized
 
+            logger.warning(
+                "Generated conversation title was empty; falling back to message snippet"
+            )
+
         except Exception:
             logger.warning(
                 "Conversation title generation failed; falling back to message snippet",

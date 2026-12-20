@@ -3,6 +3,7 @@ from kombu import Queue
 
 from app.core.config import settings
 from app.core.constants import CELERY_VISIBILITY_TIMEOUT_SECONDS
+from app.worker import logging_setup  # noqa: F401 - register Celery signals
 from app.worker.queues import QueueNames
 
 celery_app = Celery(

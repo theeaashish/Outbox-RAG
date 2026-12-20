@@ -75,8 +75,13 @@ class AuthService:
         )
 
         if session is None:
+            logger.warning("Session authentication rejected; token invalid or expired")
             raise UnauthorizedException("Authentication required")
 
+        logger.info(
+            "User authenticated",
+            extra={"phase": "success", "user_id": str(session.user_id)},
+        )
         return session
 
     def record_session_activity(self, *, session: SessionModel) -> None:
@@ -130,6 +135,7 @@ class AuthService:
         )
 
         if existing_user is not None:
+            logger.info("User registration rejected; account already exists")
             raise ConflictException("An account with this email already exists.")
 
         password_hash = self._password_hasher.hash(password=password)
@@ -171,7 +177,7 @@ class AuthService:
 
         logger.info(
             "User registered successfully",
-            extra={"user_id": str(user.id)},
+            extra={"phase": "success", "user_id": str(user.id)},
         )
 
         return user
@@ -206,6 +212,7 @@ class AuthService:
                 password=password,
                 password_hash=DUMMY_PASSWORD_HASH,
             )
+            logger.warning("Login rejected; user or credential not found")
             raise UnauthorizedException(_AUTHENTICATION_ERROR)
 
         password_valid = self._password_hasher.verify(
@@ -214,9 +221,17 @@ class AuthService:
         )
 
         if not password_valid:
+            logger.warning(
+                "Login rejected; invalid password",
+                extra={"user_id": str(user.id)},
+            )
             raise UnauthorizedException(_AUTHENTICATION_ERROR)
 
         if user.status != UserStatus.ACTIVE:
+            logger.warning(
+                "Login rejected; account is inactive",
+                extra={"user_id": str(user.id), "status": user.status.value},
+            )
             raise UnauthorizedException(_AUTHENTICATION_ERROR)
 
         if self._password_hasher.needs_rehash(credential.password_hash):
@@ -251,7 +266,7 @@ class AuthService:
 
         logger.info(
             "User logged in successfully",
-            extra={"user_id": str(user.id)},
+            extra={"phase": "success", "user_id": str(user.id)},
         )
 
         return AuthenticatedSession(
@@ -277,6 +292,7 @@ class AuthService:
         logger.info(
             "Session logout processed",
             extra={
+                "phase": "success",
                 "session_id": str(session_id),
                 "revoked": revoked,
             },
@@ -300,6 +316,7 @@ class AuthService:
         logger.info(
             "All user sessions revoked successfully",
             extra={
+                "phase": "success",
                 "user_id": str(user_id),
                 "revoked_count": revoked_count,
             },

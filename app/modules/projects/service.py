@@ -13,6 +13,7 @@ from app.core.exceptions import (
     ResourceNotFoundException,
     ValidationException,
 )
+from app.core.logging.context import trace_headers
 from app.db.models import KnowledgeBase, OutboxEvent, Project
 from app.db.models.enums import OutboxEventType
 from app.modules.projects.schemas import (
@@ -70,6 +71,10 @@ class ProjectService:
             project_id=project_id,
         )
         if project is None:
+            logger.warning(
+                "Project not found",
+                extra={"project_id": str(project_id), "user_id": str(user_id)},
+            )
             raise ResourceNotFoundException("Project not found")
         return project
 
@@ -101,11 +106,27 @@ class ProjectService:
             self._db.commit()
         except IntegrityError as exc:
             self._db.rollback()
+            logger.warning(
+                "Project creation rejected; name already exists",
+                extra={"user_id": str(user_id)},
+            )
             raise ConflictException("A project with this name already exists") from exc
         except Exception:
             self._db.rollback()
             raise
+
         self._project_repository.refresh(project)
+
+        logger.info(
+            "Project created",
+            extra={
+                "phase": "success",
+                "user_id": str(user_id),
+                "project_id": str(project.id),
+                "kb_id": str(project.knowledge_base.id),
+            },
+        )
+
         return project
 
     def list_projects(
@@ -150,11 +171,26 @@ class ProjectService:
             self._db.commit()
         except IntegrityError as exc:
             self._db.rollback()
+            logger.warning(
+                "Project update rejected; name already exists",
+                extra={"user_id": str(user_id), "project_id": str(project_id)},
+            )
             raise ConflictException("A project with this name already exists") from exc
         except Exception:
             self._db.rollback()
             raise
+
         self._project_repository.refresh(project)
+
+        logger.info(
+            "Project updated",
+            extra={
+                "phase": "success",
+                "user_id": str(user_id),
+                "project_id": str(project.id),
+            },
+        )
+
         return project
 
     def delete_project(self, *, user_id: UUID, project_id: UUID) -> None:
@@ -166,6 +202,7 @@ class ProjectService:
                     aggregate_type="project",
                     aggregate_id=project.id,
                     payload={
+                        **trace_headers(),
                         "knowledge_base_id": str(project.knowledge_base.id),
                     },
                 )
@@ -175,4 +212,6 @@ class ProjectService:
         except Exception:
             self._db.rollback()
             raise
-        logger.info("Project deleted", extra={"project_id": str(project_id)})
+        logger.info(
+            "Project deleted", extra={"phase": "success", "project_id": str(project_id)}
+        )

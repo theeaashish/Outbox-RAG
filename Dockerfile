@@ -23,7 +23,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 RUN groupadd --gid 10001 app \
     && useradd --uid 10001 --gid 10001 --create-home --no-log-init --shell /usr/sbin/nologin app \
-    && install -d -m 0750 -o app -g app /var/lib/celery /var/lib/basic-rag/uploads
+    && install -d -m 0750 -o app -g app /var/lib/celery /var/lib/basic-rag/uploads /var/lib/basic-rag/logs
 
 COPY --from=dependencies /app/.venv ./.venv
 COPY app/ ./app/

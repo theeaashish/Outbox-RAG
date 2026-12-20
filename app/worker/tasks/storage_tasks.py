@@ -33,5 +33,5 @@ def cleanup_knowledge_base_storage(knowledge_base_id: str) -> None:
 
     logger.info(
         "Knowledge base storage cleaned",
-        extra={"knowledge_base_id": str(kb_id)},
+        extra={"phase": "success", "knowledge_base_id": str(kb_id)},
     )

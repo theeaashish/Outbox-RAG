@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sys
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Protocol, TypeVar, cast
 from uuid import UUID, uuid4
@@ -9,8 +10,6 @@ from uuid import UUID, uuid4
 from fastapi import Request
 from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
-
-logger = logging.getLogger(__name__)
 
 from app.core.ai.llm.registry import LLMProviderRegistry
 from app.core.config import settings
@@ -20,6 +19,7 @@ from app.core.exceptions import (
     DatabaseException,
     ResourceNotFoundException,
 )
+from app.core.logging.context import current_trace
 from app.modules.chat import mapper
 from app.modules.chat.protocol.adapter import AGUIProtocolAdapter
 from app.modules.chat.schemas import (
@@ -35,6 +35,8 @@ from app.modules.chat.service import (
     ChatStreamToken,
 )
 from app.modules.chat.streaming import ChatStreamCancelReason
+
+logger = logging.getLogger(__name__)
 
 _STREAM_END = object()
 _T_co = TypeVar("_T_co", covariant=True)
@@ -88,12 +90,28 @@ async def _stream_loop[T](
         if not task.cancelled():
             task.exception()
 
+    def report_error(*, code: str, message: str) -> Sequence[T]:
+        """Record a stream error on the active trace, log it, and emit sink events."""
+
+        trace = current_trace.get()
+
+        if trace:
+            trace.stream_error = code
+
+        logger.error(
+            "Chat stream failed", extra={"error_code": code}, exc_info=sys.exception()
+        )
+
+        return sink.on_error(code=code, message=message)
+
     try:
         for item in sink.on_start():
             yield item
 
         while True:
             if await request.is_disconnected():
+                if trace := current_trace.get():
+                    trace.stream_error = "disconnect"
                 stream.request_cancel(ChatStreamCancelReason.CLIENT_DISCONNECT)
                 return
 
@@ -131,7 +149,7 @@ async def _stream_loop[T](
                 cancelled = stream.request_cancel(timeout_reason)
                 if cancelled and not terminal_emitted:
                     terminal_emitted = True
-                    for item in sink.on_error(
+                    for item in report_error(
                         code=timeout_code,
                         message=timeout_message,
                     ):
@@ -152,7 +170,7 @@ async def _stream_loop[T](
                 if cancelled:
                     if not terminal_emitted:
                         terminal_emitted = True
-                        for item in sink.on_error(
+                        for item in report_error(
                             code=timeout_code,
                             message=timeout_message,
                         ):
@@ -163,7 +181,7 @@ async def _stream_loop[T](
             if event is _STREAM_END:
                 if not terminal_emitted:
                     terminal_emitted = True
-                    for item in sink.on_error(
+                    for item in report_error(
                         code="INTERNAL_ERROR",
                         message="Streaming ended before completion",
                     ):
@@ -191,7 +209,7 @@ async def _stream_loop[T](
     except ResourceNotFoundException:
         if not terminal_emitted:
             terminal_emitted = True
-            for item in sink.on_error(
+            for item in report_error(
                 code="conversation_not_found",
                 message="Conversation not found",
             ):
@@ -199,7 +217,7 @@ async def _stream_loop[T](
     except DatabaseException:
         if not terminal_emitted:
             terminal_emitted = True
-            for item in sink.on_error(
+            for item in report_error(
                 code="PERSISTENCE_ERROR",
                 message="Failed to save assistant response",
             ):
@@ -211,19 +229,19 @@ async def _stream_loop[T](
                 exc.code == "OUTPUT_LIMIT"
                 or stream.snapshot.cancel_reason == ChatStreamCancelReason.OUTPUT_LIMIT
             ):
-                for item in sink.on_error(
+                for item in report_error(
                     code="OUTPUT_LIMIT",
                     message="Assistant response exceeded the output limit",
                 ):
                     yield item
             elif isinstance(exc, CitationValidationException):
-                for item in sink.on_error(
+                for item in report_error(
                     code="VALIDATION_ERROR",
                     message="Assistant response failed citation validation",
                 ):
                     yield item
             else:
-                for item in sink.on_error(
+                for item in report_error(
                     code="PROVIDER_ERROR",
                     message="Assistant generation failed",
                 ):
@@ -231,7 +249,7 @@ async def _stream_loop[T](
     except Exception:  # noqa: BLE001
         if not terminal_emitted:
             terminal_emitted = True
-            for item in sink.on_error(
+            for item in report_error(
                 code="INTERNAL_ERROR",
                 message="Internal streaming error",
             ):

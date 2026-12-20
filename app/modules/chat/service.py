@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass
 from threading import Lock
 from time import perf_counter
@@ -265,6 +266,7 @@ class ChatService:
         deadline = perf_counter() + self._title_generation_timeout_seconds
         try:
             future = _TITLE_EXECUTOR.submit(
+                copy_context().run,
                 self._title_generator.generate,
                 user_content=prepared.user_content,
             )
@@ -468,6 +470,7 @@ class ChatService:
         logger.info(
             "Chat turn prepared",
             extra={
+                "phase": "success",
                 "conversation_id": str(conversation_id),
                 "knowledge_base_id": str(knowledge_base_id),
                 "routing_mode": routing.mode.value,
@@ -703,6 +706,10 @@ class ChatService:
                     timeout_seconds=remaining,
                     use_fallback=True,
                 )
+            logger.info(
+                "Chat response saved",
+                extra={"phase": "success", "cited_count": len(cited_citations)},
+            )
             return ChatTurnResult(
                 assistant_message=assistant_message,
                 context=prepared.context,
@@ -785,13 +792,18 @@ class ChatService:
                             ttft_ms = round(
                                 (first_token_at - generation_started_at) * 1000
                             )
-                            logger.info(
-                                "First chat token received",
+                            slow = ttft_ms >= settings.log_slow_first_token_ms
+                            logger.log(
+                                logging.WARNING if slow else logging.INFO,
+                                "First chat token delayed"
+                                if slow
+                                else "First chat token received",
                                 extra={
                                     "conversation_id": str(prepared.conversation_id),
                                     "knowledge_base_id": str(
                                         prepared.knowledge_base_id
                                     ),
+                                    "phase": "success",
                                     "time_to_first_token_ms": ttft_ms,
                                 },
                             )
@@ -915,6 +927,7 @@ class ChatService:
                 logger.info(
                     "Chat stream completed",
                     extra={
+                        "phase": "success",
                         "conversation_id": str(prepared.conversation_id),
                         "knowledge_base_id": str(prepared.knowledge_base_id),
                         "routing_mode": prepared.routing.mode.value,
