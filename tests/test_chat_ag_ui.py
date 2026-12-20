@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+from ag_ui.encoder import EventEncoder
 from fastapi.testclient import TestClient
 
 from app.core.ai.context.models import AssembledContext, ContextChunk
@@ -33,16 +34,10 @@ from app.main import app
 from app.modules.chat.controller import ChatController
 from app.modules.chat.protocol.adapter import AGUIProtocolAdapter
 from app.modules.chat.protocol.mapper import (
-    encode_event,
     to_citations_event,
     to_metadata_event,
-    to_run_error,
     to_run_finished,
-    to_run_started,
     to_sources_final_event,
-    to_text_message_content,
-    to_text_message_end,
-    to_text_message_start,
 )
 from app.modules.chat.protocol.schemas import AGUIMessageInput, RunAgentInput
 from app.modules.chat.service import (
@@ -98,6 +93,7 @@ def test_run_agent_input_wire_contract_aliases():
     payload = {
         "threadId": "11111111-1111-1111-1111-111111111111",
         "runId": "run-xyz",
+        "protocolVersion": "1.0",
         "parentRunId": "parent-abc",
         "state": {"step": 1},
         "messages": [
@@ -112,6 +108,7 @@ def test_run_agent_input_wire_contract_aliases():
     parsed = RunAgentInput.model_validate(payload)
     assert parsed.thread_id == "11111111-1111-1111-1111-111111111111"
     assert parsed.run_id == "run-xyz"
+    assert parsed.protocol_version == "1.0"
     assert parsed.parent_run_id == "parent-abc"
     assert parsed.state == {"step": 1}
     assert len(parsed.messages) == 3
@@ -124,39 +121,11 @@ def test_run_agent_input_wire_contract_aliases():
 # =====================================================================
 
 
-def test_mapper_events_and_encoding():
-    # RUN_STARTED
-    run_started = to_run_started(run_id="run-1", thread_id="thread-1")
-    encoded_started = encode_event(run_started)
-    assert encoded_started.startswith("data: ")
-    assert encoded_started.endswith("\n\n")
-    data_started = json.loads(encoded_started[6:].strip())
-    assert data_started["type"] == "RUN_STARTED"
-    assert data_started["runId"] == "run-1"
-    assert data_started["threadId"] == "thread-1"
-
-    # TEXT_MESSAGE_START, CONTENT, END
-    msg_start = to_text_message_start(message_id="msg-1", role="assistant")
-    data_start = json.loads(encode_event(msg_start)[6:].strip())
-    assert data_start["type"] == "TEXT_MESSAGE_START"
-    assert data_start["messageId"] == "msg-1"
-    assert data_start["role"] == "assistant"
-
-    msg_content = to_text_message_content(message_id="msg-1", delta="Hello ")
-    data_content = json.loads(encode_event(msg_content)[6:].strip())
-    assert data_content["type"] == "TEXT_MESSAGE_CONTENT"
-    assert data_content["messageId"] == "msg-1"
-    assert data_content["delta"] == "Hello "
-
-    msg_end = to_text_message_end(message_id="msg-1")
-    data_end = json.loads(encode_event(msg_end)[6:].strip())
-    assert data_end["type"] == "TEXT_MESSAGE_END"
-    assert data_end["messageId"] == "msg-1"
-
+def test_mapper_usage_and_custom_payloads():
     # RUN_FINISHED with usage mapping
     usage = LLMUsage(prompt_tokens=15, completion_tokens=42, total_tokens=57)
     run_finished = to_run_finished(run_id="run-1", thread_id="thread-1", usage=usage)
-    data_finished = json.loads(encode_event(run_finished)[6:].strip())
+    data_finished = run_finished.model_dump(mode="json", by_alias=True)
     assert data_finished["type"] == "RUN_FINISHED"
     assert data_finished["runId"] == "run-1"
     assert data_finished["threadId"] == "thread-1"
@@ -169,16 +138,9 @@ def test_mapper_events_and_encoding():
         "totalTokens": 57,
     }
 
-    # RUN_ERROR
-    run_error = to_run_error(message="Network glitch", code="PROVIDER_ERROR")
-    data_error = json.loads(encode_event(run_error)[6:].strip())
-    assert data_error["type"] == "RUN_ERROR"
-    assert data_error["message"] == "Network glitch"
-    assert data_error["code"] == "PROVIDER_ERROR"
-
     # CUSTOM metadata & citations
     meta = to_metadata_event(conversation_id="conv-1", source_count=2)
-    data_meta = json.loads(encode_event(meta)[6:].strip())
+    data_meta = meta.model_dump(mode="json", by_alias=True)
     assert data_meta["type"] == "CUSTOM"
     assert data_meta["name"] == "metadata"
     assert data_meta["value"] == {"conversationId": "conv-1", "sourceCount": 2}
@@ -200,7 +162,7 @@ def test_mapper_events_and_encoding():
         ],
     )
     citations = to_citations_event(context=context)
-    data_citations = json.loads(encode_event(citations)[6:].strip())
+    data_citations = citations.model_dump(mode="json", by_alias=True)
     assert data_citations["type"] == "CUSTOM"
     assert data_citations["name"] == "citations"
     assert len(data_citations["value"]["sources"]) == 1
@@ -214,6 +176,19 @@ def test_mapper_events_and_encoding():
 # =====================================================================
 
 
+@pytest.mark.parametrize(
+    ("usage", "expected"),
+    [
+        (LLMUsage(5, 2, 99), {"inputTokens": 5, "outputTokens": 2, "totalTokens": 7}),
+        (LLMUsage(5, None, 8), {"inputTokens": 5, "totalTokens": 8}),
+        (LLMUsage(5, 0, None), {"inputTokens": 5, "outputTokens": 0, "totalTokens": 5}),
+    ],
+)
+def test_run_usage_normalizes_totals_and_preserves_missing_counts(usage, expected):
+    event = to_run_finished(run_id="run", thread_id="thread", usage=usage)
+    assert event.model_dump(by_alias=True)["usage"] == [expected]
+
+
 def test_adapter_defers_text_message_start_until_first_token():
     asst_id = uuid4()
     adapter = AGUIProtocolAdapter(
@@ -225,7 +200,14 @@ def test_adapter_defers_text_message_start_until_first_token():
     # on_start
     start_frames = adapter.on_start()
     assert len(start_frames) == 1
-    assert json.loads(start_frames[0][6:].strip())["type"] == "RUN_STARTED"
+    assert start_frames[0].startswith(b"data: ")
+    assert start_frames[0].endswith(b"\n\n")
+    assert json.loads(start_frames[0][6:]) == {
+        "type": "RUN_STARTED",
+        "protocolVersion": "1.0",
+        "threadId": "thread-1",
+        "runId": "run-1",
+    }
 
     # metadata event: no TEXT_MESSAGE_START yet
     meta_frames = adapter.on_event(
@@ -306,6 +288,46 @@ def test_adapter_defers_text_message_start_until_first_token():
     assert ev5["messageId"] == str(asst_id)
     assert ev6["type"] == "RUN_FINISHED"
     assert ev6["usage"][0]["totalTokens"] == 7
+
+
+@pytest.mark.parametrize("content", ["Saved answer π\nsecond line", ""])
+def test_completion_without_tokens_never_emits_an_empty_text_message(content: str):
+    message_id = uuid4()
+    adapter = AGUIProtocolAdapter(
+        run_id="run-1", thread_id="thread-1", assistant_message_id=message_id
+    )
+    adapter.on_start()
+    completion = ChatStreamEvent(
+        type=ChatStreamEventType.COMPLETE,
+        payload=ChatStreamComplete(
+            assistant_message=Message(
+                id=message_id,
+                conversation_id=uuid4(),
+                role=MessageRole.ASSISTANT,
+                content=content,
+                sources=[],
+            ),
+            context=None,
+            model="test",
+            finish_reason="stop",
+            usage=None,
+        ),
+    )
+    events = [json.loads(frame[6:]) for frame in adapter.on_event(completion)]
+    if content:
+        assert [event["type"] for event in events] == [
+            "TEXT_MESSAGE_START",
+            "TEXT_MESSAGE_CONTENT",
+            "CUSTOM",
+            "TEXT_MESSAGE_END",
+            "RUN_FINISHED",
+        ]
+        assert events[1]["delta"] == content
+        assert events[2]["name"] == "sources.final"
+    else:
+        assert [event["type"] for event in events] == ["RUN_ERROR"]
+    assert adapter.on_event(completion) == []
+    assert adapter.on_error(code="PROVIDER_ERROR", message="late error") == []
 
 
 def test_adapter_provider_error_before_first_token_emits_no_message_start():
@@ -1205,7 +1227,7 @@ def test_sources_final_event_wire_contract_and_camel_case_keys():
     ]
 
     event = to_sources_final_event(sources=sources)
-    encoded = encode_event(event)
+    encoded = EventEncoder().encode(event)
     data = json.loads(encoded[6:].strip())
 
     assert data["type"] == "CUSTOM"

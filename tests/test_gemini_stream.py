@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock
 
 import pytest
+from google.genai import types
 from langchain_core.messages import AIMessageChunk
 
 from app.core.ai.llm._bounded_stream import stream_langchain_chunks
@@ -8,6 +9,29 @@ from app.core.ai.llm.gemini import GeminiLLMProvider
 from app.core.ai.llm.models import ChatMessage, LLMStreamCompletion, LLMStreamDelta
 from app.core.exceptions import AIServiceException
 from app.db.models.enums import MessageRole
+
+
+@pytest.mark.parametrize(
+    ("candidates", "thoughts", "expected"),
+    [
+        (None, None, None),
+        (0, None, 0),
+        (2, 3, 5),
+        (None, 2, 2),
+    ],
+)
+def test_gemini_output_usage_distinguishes_missing_from_zero(
+    candidates, thoughts, expected
+):
+    response = types.GenerateContentResponse(
+        usage_metadata=types.GenerateContentResponseUsageMetadata(
+            candidates_token_count=candidates,
+            thoughts_token_count=thoughts,
+        )
+    )
+    _, _, usage = GeminiLLMProvider._answer_chunk(MagicMock(), response)
+    assert usage is not None
+    assert usage.completion_tokens == expected
 
 
 def test_extract_text_from_string_and_content_blocks():

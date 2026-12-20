@@ -333,16 +333,16 @@ class GeminiLLMProvider(LLMProvider):
                 and (part.thought is None or part.thought is False)
             )
         metadata = response.usage_metadata
-        usage = (
-            LLMUsage(
+        usage = None
+        if metadata is not None:
+            output = metadata.candidates_token_count
+            if metadata.thoughts_token_count is not None:
+                output = (output or 0) + metadata.thoughts_token_count
+            usage = LLMUsage(
                 prompt_tokens=metadata.prompt_token_count,
-                completion_tokens=(metadata.candidates_token_count or 0)
-                + (metadata.thoughts_token_count or 0),
+                completion_tokens=output,
                 total_tokens=metadata.total_token_count,
             )
-            if metadata is not None
-            else None
-        )
         return answer, reason, usage
 
     def _to_langchain_messages(self, messages: list[ChatMessage]) -> list[BaseMessage]:

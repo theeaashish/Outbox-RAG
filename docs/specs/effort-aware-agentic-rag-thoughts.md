@@ -75,6 +75,7 @@ Clients pass `effort` inside `RunAgentInput.forwardedProps` alongside the existi
 
 ```json
 {
+  "protocolVersion": "1.0",
   "threadId": "<conversation-uuid>",
   "runId": "<client-run-id>",
   "messages": [
@@ -91,6 +92,7 @@ Clients pass `effort` inside `RunAgentInput.forwardedProps` alongside the existi
 }
 ```
 
+- Each peer declares its own [AG-UI protocol version](https://docs.ag-ui.com/spec/1.0/basic/versioning). The client sends `protocolVersion` at the request root. Accept older requests without it. The server sets `RUN_STARTED.protocolVersion` from the SDK’s `PROTOCOL_VERSION` independently of the request.
 - The browser sends `threadId`, `runId`, and an `id` on each message in the AG-UI envelope. Keep the local `app.modules.chat.protocol.schemas.RunAgentInput` as the route input. All three IDs remain optional for existing v2 callers. Validate a supplied `threadId` against the route and derive the response thread ID from the route. Generate a server run ID when omitted. The latest message must be a user message with string content.
 - For v2, omission of `effort` resolves to `fast` during rollout. As with `model`, read it from object-shaped `forwardedProps`. Explicit `fast` and `balanced` values are trimmed and case-insensitive.
 - Explicit `deep` returns HTTP 400 with `ValidationException("Deep research mode is not enabled yet")`. Other unsupported values, including `null` and numbers, return HTTP 400.
@@ -100,7 +102,7 @@ Clients pass `effort` inside `RunAgentInput.forwardedProps` alongside the existi
 Expected event sequence for a knowledge-grounded `balanced` turn:
 
 ```text
-1.  RUN_STARTED                 { threadId, runId }
+1.  RUN_STARTED                 { threadId, runId, protocolVersion: "1.0" }
 2.  CUSTOM                      { name: "metadata", value: { conversationId, effort: "balanced" } }
 3.  STEP_STARTED                { stepName: "planning" }
 4.  REASONING_START             { messageId: "<reasoning_span_1>" }
@@ -272,6 +274,8 @@ Apply an absolute request deadline and zero LLM retries at the transport level f
      - Check `lifecycle.accepts_provider_output()` between chunks while consuming the graph. Require one successful completion marker, a nonempty answer, and normal graph exhaustion before atomically claiming completion. This lets the synthesis closing step pass through while generation is still active. Once claimed, switch to the finalization deadline and reuse the shared `COMPLETE` flow.
 
 2. **`app/modules/chat/protocol/mapper.py` & `adapter.py`:**
+   - Construct standard events directly with SDK classes in the adapter. Use the mapper for payload transformations such as token usage and custom source data. Encode each SSE frame once with `EventEncoder` and pass UTF-8 bytes to `EventSourceResponse`.
+   - Keep the early `citations` lookup for live inline citation pills. Only entries marked as cited in `sources.final` or saved history contribute to the drawer and count.
    - Model `ChatStreamMetadata.source_count` as optional. Use absence only for Balanced knowledge turns, where the mapper emits `effort: "balanced"` and omits `sourceCount`. Emit metadata once. Keep the existing shape for Fast and casual turns.
    - Import and map standard AG-UI 1.0 SDK events from `ag_ui.core`:
      - `StepStartedEvent`, `StepFinishedEvent`
@@ -314,6 +318,7 @@ _(Inspect actual symbol names in the repo before editing.)_
 
 ### 5.2 AG-UI 1.0 Protocol Parsing (`apps/web/src/features/chat/ag-ui-protocol.ts`)
 
+- A `RUN_ERROR` may open the stream or supersede a `RUN_FINISHED` before the stream closes. Preserve the error code in both cases and ignore duplicate errors and events for stopping runs.
 - Accept both metadata shapes in §3.2. Update the citation observer in the same change. Keep metadata and citation events ordered and unique. Validate the citation batch length only when metadata supplied a count. An empty citation batch is valid when the count is absent or zero.
 - Extend the AG-UI chunk/event observer to handle:
   - `STEP_STARTED` / `STEP_FINISHED`

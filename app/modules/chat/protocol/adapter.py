@@ -3,6 +3,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from uuid import UUID
 
+from ag_ui.core import PROTOCOL_VERSION
+from ag_ui.core.events import (
+    BaseEvent,
+    RunErrorEvent,
+    RunStartedEvent,
+    TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
+)
+from ag_ui.encoder import EventEncoder
+
 from app.modules.chat.protocol import mapper
 from app.modules.chat.service import (
     ChatStreamCitations,
@@ -13,6 +24,13 @@ from app.modules.chat.service import (
     ChatStreamMetadata,
     ChatStreamToken,
 )
+
+_encoder = EventEncoder()
+
+
+def _frames(*events: BaseEvent) -> list[bytes]:
+    # EventSourceResponse passes bytes through. Strings would be framed twice.
+    return [_encoder.encode(event).encode("utf-8") for event in events]
 
 
 class AGUIProtocolAdapter:
@@ -33,11 +51,29 @@ class AGUIProtocolAdapter:
 
     def on_start(self) -> Sequence[bytes]:
         """Emit RUN_STARTED when the stream connection initiates."""
-        event = mapper.to_run_started(
-            run_id=self.run_id,
-            thread_id=self.thread_id,
+        return _frames(
+            RunStartedEvent(
+                run_id=self.run_id,
+                thread_id=self.thread_id,
+                protocol_version=PROTOCOL_VERSION,
+            )
         )
-        return [mapper.encode_event_bytes(event)]
+
+    def _text_frames(self, delta: str) -> list[bytes]:
+        if not delta:
+            return []
+        content = TextMessageContentEvent(
+            message_id=self.assistant_message_id, delta=delta
+        )
+        if self._text_message_started:
+            return _frames(content)
+        self._text_message_started = True
+        return _frames(
+            TextMessageStartEvent(
+                message_id=self.assistant_message_id, role="assistant"
+            ),
+            content,
+        )
 
     def on_event(self, event: ChatStreamEvent) -> Sequence[bytes]:
         """Map a domain event to AG-UI SSE frame(s)."""
@@ -50,41 +86,18 @@ class AGUIProtocolAdapter:
                 conversation_id=str(event.payload.conversation_id),
                 source_count=event.payload.source_count,
             )
-            return [mapper.encode_event_bytes(custom_event)]
+            return _frames(custom_event)
 
         if event.type == ChatStreamEventType.CITATIONS:
             assert isinstance(event.payload, ChatStreamCitations)
             custom_event = mapper.to_citations_event(
                 context=event.payload.context,
             )
-            return [mapper.encode_event_bytes(custom_event)]
+            return _frames(custom_event)
 
         if event.type == ChatStreamEventType.TOKEN:
             assert isinstance(event.payload, ChatStreamToken)
-            if not event.payload.delta:
-                return []
-
-            token_frames: list[bytes] = []
-            if not self._text_message_started:
-                self._text_message_started = True
-                token_frames.append(
-                    mapper.encode_event_bytes(
-                        mapper.to_text_message_start(
-                            message_id=self.assistant_message_id,
-                            role="assistant",
-                        )
-                    )
-                )
-
-            token_frames.append(
-                mapper.encode_event_bytes(
-                    mapper.to_text_message_content(
-                        message_id=self.assistant_message_id,
-                        delta=event.payload.delta,
-                    )
-                )
-            )
-            return token_frames
+            return self._text_frames(event.payload.delta)
 
         if event.type == ChatStreamEventType.CONVERSATION_TITLE:
             assert isinstance(event.payload, ChatStreamConversationTitle)
@@ -92,46 +105,31 @@ class AGUIProtocolAdapter:
                 conversation_id=str(event.payload.conversation_id),
                 title=event.payload.title,
             )
-            return [mapper.encode_event_bytes(custom_event)]
+            return _frames(custom_event)
 
         if event.type == ChatStreamEventType.COMPLETE:
             assert isinstance(event.payload, ChatStreamComplete)
-            complete_frames: list[bytes] = []
+            message = event.payload.assistant_message
+            frames: list[bytes] = []
             if not self._text_message_started:
-                self._text_message_started = True
-                complete_frames.append(
-                    mapper.encode_event_bytes(
-                        mapper.to_text_message_start(
-                            message_id=self.assistant_message_id,
-                            role="assistant",
-                        )
+                if not message.content.strip():
+                    return self.on_error(
+                        code="PROVIDER_ERROR", message="Empty assistant response"
                     )
-                )
-            complete_frames.append(
-                mapper.encode_event_bytes(
-                    mapper.to_sources_final_event(
-                        sources=event.payload.assistant_message.sources,
-                    )
-                )
-            )
-            complete_frames.append(
-                mapper.encode_event_bytes(
-                    mapper.to_text_message_end(
-                        message_id=self.assistant_message_id,
-                    )
-                )
-            )
-            complete_frames.append(
-                mapper.encode_event_bytes(
+                frames = self._text_frames(message.content)
+            frames.extend(
+                _frames(
+                    mapper.to_sources_final_event(sources=message.sources),
+                    TextMessageEndEvent(message_id=self.assistant_message_id),
                     mapper.to_run_finished(
                         run_id=self.run_id,
                         thread_id=self.thread_id,
                         usage=event.payload.usage,
-                    )
+                    ),
                 )
             )
             self._terminal_emitted = True
-            return complete_frames
+            return frames
 
         return []
 
@@ -140,11 +138,4 @@ class AGUIProtocolAdapter:
         if self._terminal_emitted:
             return []
         self._terminal_emitted = True
-        return [
-            mapper.encode_event_bytes(
-                mapper.to_run_error(
-                    message=message,
-                    code=code,
-                )
-            )
-        ]
+        return _frames(RunErrorEvent(message=message, code=code))
