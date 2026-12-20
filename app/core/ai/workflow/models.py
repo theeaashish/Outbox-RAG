@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from asyncio import CancelledError
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -8,8 +9,8 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.ai.llm.base import LLMProvider
+from app.core.ai.retrieval.models import RetrievedChunkDTO
 from app.core.config import Settings
 
 
@@ -48,6 +49,10 @@ class WorkflowLifecycle(Protocol):
 
     def close_provider_stream(self) -> None: ...
 
+    def request_cancel(self) -> bool:
+        """Request cooperative cancellation for the active workflow turn."""
+        ...
+
 
 @dataclass(frozen=True, slots=True)
 class WorkflowDeadline:
@@ -83,6 +88,19 @@ class WorkflowDeadline:
         """Return True when the generation deadline has elapsed."""
         return self.remaining_seconds(now=now) <= 0.0
 
+    def require_remaining(self, lifecycle: WorkflowLifecycle) -> float:
+        """Return remaining budget in seconds or raise on cancellation or expiry."""
+
+        if not lifecycle.accepts_provider_output():
+            raise CancelledError("Workflow turn was cancelled")
+
+        remaining = self.remaining_seconds()
+
+        if remaining <= 0:
+            raise TimeoutError("Workflow exhausted the generation budget")
+
+        return remaining
+
     def cap_timeout(
         self,
         stage_timeout_seconds: float,
@@ -113,11 +131,13 @@ class BalancedWorkflowConfig:
     search_timeout_seconds: float
     planner_max_output_tokens: int
     refiner_max_output_tokens: int
+    stream_max_buffered_characters: int
 
     @classmethod
     def from_settings(cls, app_settings: Settings) -> BalancedWorkflowConfig:
         """Build a run-scoped configuration snapshot from application settings."""
         return cls(
+            stream_max_buffered_characters=app_settings.chat_stream_max_buffered_characters,
             max_hops=app_settings.balanced_max_hops,
             max_planned_queries=app_settings.balanced_max_planned_queries,
             per_query_limit=app_settings.balanced_per_query_limit,
@@ -134,6 +154,23 @@ class BalancedWorkflowConfig:
         )
 
 
+class WorkflowRetriever(Protocol):
+    """A tenant-scoped search returning detached evidence."""
+
+    def __call__(
+        self,
+        *,
+        user_id: UUID,
+        knowledge_base_id: UUID,
+        query: str,
+        config: BalancedWorkflowConfig,
+        deadline: WorkflowDeadline,
+        lifecycle: WorkflowLifecycle,
+    ) -> list[RetrievedChunkDTO]:
+        """Execute one tenant-scoped search and return detached chunk DTOs."""
+        ...
+
+
 @dataclass(frozen=True, slots=True)
 class BalancedWorkflowDependencies:
     """
@@ -148,5 +185,5 @@ class BalancedWorkflowDependencies:
     lifecycle: WorkflowLifecycle
     deadline: WorkflowDeadline
     assistant_message_id: UUID
-    embedding_generator: EmbeddingGenerator
+    retrieve: WorkflowRetriever
     config: BalancedWorkflowConfig

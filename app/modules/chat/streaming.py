@@ -107,7 +107,9 @@ class ChatStreamLifecycle:
         with self._lock:
             return self._state is ChatStreamState.STREAMING
 
-    def request_cancel(self, reason: ChatStreamCancelReason) -> bool:
+    def request_cancel(
+        self, reason: ChatStreamCancelReason = ChatStreamCancelReason.CLIENT_DISCONNECT
+    ) -> bool:
         """
         Attempt to cancel an active stream.
 

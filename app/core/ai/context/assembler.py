@@ -2,10 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from typing import ClassVar
-from uuid import UUID
 
 from app.core.ai.context.models import AssembledContext, ContextChunk
-from app.core.ai.retrieval.models import RetrievedChunk, RetrievedChunkDTO
+from app.core.ai.retrieval.models import (
+    RetrievedChunk,
+    RetrievedChunkDTO,
+    deduplicate_chunks,
+)
 from app.core.config import settings
 from app.core.exceptions import ValidationException
 
@@ -60,7 +63,9 @@ class ContextAssembler:
             else item
             for item in retrieved_chunks
         ]
-        deduplicated = self._deduplicate_chunks(chunks)
+        deduplicated = sorted(
+            deduplicate_chunks(chunks), key=lambda chunk: chunk.similarity, reverse=True
+        )
         if not deduplicated:
             return AssembledContext(
                 query=query,
@@ -78,24 +83,6 @@ class ContextAssembler:
             block=block,
             chunks=context_chunks,
         )
-
-    def _deduplicate_chunks(
-        self,
-        retrieved_chunks: list[RetrievedChunkDTO],
-    ) -> list[RetrievedChunkDTO]:
-        """
-        Deduplicate chunks by (document_id, chunk_index), retaining the one with highest similarity.
-        Preserves similarity-descending order.
-        """
-        best_by_key: dict[tuple[UUID, int], RetrievedChunkDTO] = {}
-
-        for item in retrieved_chunks:
-            key = (item.document_id, item.chunk_index)
-            existing = best_by_key.get(key)
-            if existing is None or item.similarity > existing.similarity:
-                best_by_key[key] = item
-
-        return sorted(best_by_key.values(), key=lambda x: x.similarity, reverse=True)
 
     def _format_source_header(
         self,

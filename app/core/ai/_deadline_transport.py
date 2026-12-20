@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from functools import partial
 from threading import Lock
 from time import monotonic
+from typing import Protocol
 
 import httpx
 from anyio import CancelScope, fail_after
@@ -16,6 +17,18 @@ from anyio.from_thread import BlockingPortal, start_blocking_portal
 
 class ProviderRequestCancelled(Exception):
     """An in-flight provider request was closed by its consumer."""
+
+
+class ProviderRequestLifecycle(Protocol):
+    """Own the active closeable provider operation for one turn."""
+
+    def register_provider_stream(self, provider_stream: object) -> None:
+        """Register the active closeable provider operation for cancellation."""
+        ...
+
+    def close_provider_stream(self) -> None:
+        """Close and clear the registered provider operation, if any."""
+        ...
 
 
 class ProviderRequestDeadline:
@@ -28,12 +41,26 @@ class ProviderRequestDeadline:
         self._active: tuple[BlockingPortal, CancelScope] | None = None
 
     @contextmanager
-    def activate(self) -> Generator[None]:
+    def activate(
+        self, lifecycle: ProviderRequestLifecycle | None = None
+    ) -> Generator[None]:
+        """Bind this deadline to the current context and optional turn lifecycle."""
         token = _request_deadline.set(self)
+
         try:
+            if lifecycle is not None:
+                lifecycle.register_provider_stream(self)
             yield
+
         finally:
             _request_deadline.reset(token)
+
+            if lifecycle is not None:
+                lifecycle.close_provider_stream()
+
+    def close(self) -> None:
+        """Allow the turn lifecycle to interrupt a structured request."""
+        self.cancel()
 
     def cancel(self) -> None:
         with self._lock:

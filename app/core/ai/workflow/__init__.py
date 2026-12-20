@@ -4,6 +4,7 @@ from app.core.ai.workflow.models import (
     ChatEffort,
     WorkflowDeadline,
     WorkflowLifecycle,
+    WorkflowRetriever,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "ChatEffort",
     "WorkflowDeadline",
     "WorkflowLifecycle",
+    "WorkflowRetriever",
 ]

@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from anyio import Event as AsyncEvent
 from anyio.abc import TaskStatus
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import NullPool, QueuePool
@@ -189,3 +189,56 @@ def test_bounded_read_interrupts_stalled_database_handshake(
             server.shutdown()
             thread.join()
             bounded_read._read_portal().call(test_engine.dispose)
+
+
+def test_cancel_after_checkout_skips_vector_query(monkeypatch: pytest.MonkeyPatch):
+    """Ensure cancellation right after connection checkout skips vector search."""
+    lifecycle = ChatStreamLifecycle()
+    search = MagicMock(return_value=[])
+    monkeypatch.setattr(detached.DocumentChunkRepository, "search_similar", search)
+
+    def read(callback, **kwargs):
+        # Simulate disconnect after checkout while setting the statement timeout.
+        lifecycle.request_cancel()
+        return callback(MagicMock(spec=Session))
+
+    monkeypatch.setattr(detached, "run_bounded_read", read)
+    retrieve = detached.build_retriever(MagicMock(spec=EmbeddingGenerator))
+    with pytest.raises(CancelledError):
+        retrieve(
+            user_id=uuid4(),
+            knowledge_base_id=uuid4(),
+            query="search",
+            config=BalancedWorkflowConfig.from_settings(settings),
+            lifecycle=lifecycle,
+            deadline=WorkflowDeadline.from_timeout(10),
+        )
+    search.assert_not_called()
+
+
+def test_cancel_during_checkout_skips_statement_setup():
+    """Ensure cancellation during connection checkout skips statement timeout SQL."""
+    lifecycle = ChatStreamLifecycle()
+    engine = bounded_read._read_engine.sync_engine
+    statements = MagicMock()
+
+    def cancel_on_checkout(*args):
+        lifecycle.request_cancel()
+
+    event.listen(engine, "checkout", cancel_on_checkout)
+    event.listen(engine, "before_cursor_execute", statements)
+    try:
+        with pytest.raises(CancelledError):
+            detached.retrieve_detached(
+                user_id=uuid4(),
+                knowledge_base_id=uuid4(),
+                query="search",
+                embedding_generator=MagicMock(spec=EmbeddingGenerator),
+                config=BalancedWorkflowConfig.from_settings(settings),
+                lifecycle=lifecycle,
+                deadline=WorkflowDeadline.from_timeout(5),
+            )
+    finally:
+        event.remove(engine, "checkout", cancel_on_checkout)
+        event.remove(engine, "before_cursor_execute", statements)
+    statements.assert_not_called()

@@ -42,10 +42,19 @@ def _close_read_pool() -> None:
             _resources.close()
 
 
-def run_bounded_read[T](read: Callable[[Session], T], *, deadline: float) -> T:
+def run_bounded_read[T](
+    read: Callable[[Session], T],
+    *,
+    deadline: float,
+    before_execute: Callable[[], object] | None = None,
+) -> T:
     """Run one synchronous repository read with an absolute database I/O deadline."""
 
     def read_in_session(connection: Connection) -> T:
+        """Check cancellation, set statement_timeout, and execute the read."""
+        # Cancellation may have won while waiting for a pooled connection.
+        if before_execute is not None:
+            before_execute()
         with managed_session(bind=connection) as db:
             remaining_ms = int((deadline - monotonic()) * 1000)
             if remaining_ms < 1:

@@ -19,6 +19,7 @@ from app.core.ai._deadline_transport import (
     DeadlineHTTPTransport,
     ProviderRequestCancelled,
     ProviderRequestDeadline,
+    ProviderRequestLifecycle,
 )
 from app.core.ai.classification import classify_ai_exception
 from app.core.ai.llm._bounded_stream import (
@@ -148,6 +149,7 @@ class GroqLLMProvider(LLMProvider):
         *,
         timeout_seconds: float,
         max_output_tokens: int,
+        lifecycle: ProviderRequestLifecycle | None = None,
     ) -> T:
         validate_request_budget(timeout_seconds, max_output_tokens)
         instructions: ChatCompletionMessageParam = {
@@ -159,7 +161,7 @@ class GroqLLMProvider(LLMProvider):
             ),
         }
         try:
-            with ProviderRequestDeadline(timeout_seconds).activate():
+            with ProviderRequestDeadline(timeout_seconds).activate(lifecycle):
                 response = self._bounded_client.chat.completions.create(
                     model=self._model_name,
                     messages=[instructions, *self._to_groq_messages(messages)],

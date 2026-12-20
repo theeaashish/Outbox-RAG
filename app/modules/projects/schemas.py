@@ -6,14 +6,18 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 
+PROJECT_NAME_MAX_LENGTH = 60
+PROJECT_DESCRIPTION_MAX_LENGTH = 280
+
+
 class ProjectCreateRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=255)
-    description: str | None = None
+    name: str = Field(min_length=1, max_length=PROJECT_NAME_MAX_LENGTH)
+    description: str | None = Field(default=None, max_length=PROJECT_DESCRIPTION_MAX_LENGTH)
 
 
 class ProjectUpdateRequest(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=255)
-    description: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=PROJECT_NAME_MAX_LENGTH)
+    description: str | None = Field(default=None, max_length=PROJECT_DESCRIPTION_MAX_LENGTH)
 
 
 class ProjectResponse(BaseModel):

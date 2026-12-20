@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -132,3 +133,18 @@ class RetrievedChunkDTO:
             provenance=retrieved.provenance,
             similarity=retrieved.similarity,
         )
+
+
+def deduplicate_chunks(chunks: Sequence[RetrievedChunkDTO]) -> list[RetrievedChunkDTO]:
+    """Keep the best measured hit per document position, in first-seen order."""
+
+    best: dict[tuple[UUID, int], RetrievedChunkDTO] = {}
+
+    for chunk in chunks:
+        key = (chunk.document_id, chunk.chunk_index)
+        previous = best.get(key)
+
+        if previous is None or chunk.similarity > previous.similarity:
+            best[key] = chunk
+
+    return list(best.values())

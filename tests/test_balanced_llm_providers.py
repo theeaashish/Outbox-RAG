@@ -4,15 +4,19 @@ import json
 from asyncio import CancelledError
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Barrier, Event
 from types import SimpleNamespace
 from typing import Literal, assert_type
+from unittest.mock import MagicMock
+from uuid import uuid4
 
 import httpx
 import pytest
 from anyio import sleep, to_thread
 from pydantic import BaseModel, ValidationError
 
+from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.ai.llm.base import LLMProvider
 from app.core.ai.llm.gemini import GeminiLLMProvider
 from app.core.ai.llm.groq import GroqLLMProvider
@@ -22,7 +26,15 @@ from app.core.ai.llm.models import (
     LLMStreamDelta,
     LLMUsage,
 )
-from app.core.ai.workflow.models import QueryPlanOutput, RefinementOutput
+from app.core.ai.workflow.balanced_graph import build_balanced_graph, run_balanced_graph
+from app.core.ai.workflow.models import (
+    BalancedWorkflowConfig,
+    BalancedWorkflowDependencies,
+    QueryPlanOutput,
+    RefinementOutput,
+    WorkflowDeadline,
+)
+from app.core.ai.workflow.state import BalancedRagInput
 from app.core.config import settings
 from app.core.exceptions import (
     AIProviderTimeoutException,
@@ -33,6 +45,7 @@ from app.core.exceptions import (
 )
 from app.db.models.enums import MessageRole
 from app.modules.chat.streaming import ChatStreamCancelReason, ChatStreamLifecycle
+from app.modules.retrieval import detached
 
 type Vendor = Literal["gemini", "groq"]
 type Handler = Callable[[httpx.Request], httpx.Response]
@@ -599,7 +612,7 @@ def test_bounded_settings_do_not_mutate_fast_or_title_client(
     transport: ProviderTransport,
 ) -> None:
     transport.provider.generate_structured(
-        MESSAGES, QueryPlanOutput, timeout_seconds=0.125, max_output_tokens=256
+        MESSAGES, QueryPlanOutput, timeout_seconds=2, max_output_tokens=256
     )
     transport.handler = lambda _: transport.complete("Title")
     assert transport.provider.generate(MESSAGES).content == "Title"
@@ -890,3 +903,118 @@ def test_cancel_during_trickling_stream_releases_worker(
         assert pending.result(timeout=1) is None
     assert body.closed.is_set()
     assert len(transport.requests) == 1
+
+
+def graph_turn(
+    transport: ProviderTransport, embedder: EmbeddingGenerator
+) -> tuple[BalancedRagInput, BalancedWorkflowDependencies]:
+    """Build inputs and real-provider workflow dependencies for integration graph tests."""
+
+    inputs = BalancedRagInput(
+        user_id=uuid4(),
+        knowledge_base_id=uuid4(),
+        conversation_id=uuid4(),
+        model_id=transport.model,
+        user_query="Original question",
+        history=[],
+    )
+    deps = BalancedWorkflowDependencies(
+        llm_provider=transport.provider,
+        retrieve=detached.build_retriever(embedder),
+        assistant_message_id=uuid4(),
+        deadline=WorkflowDeadline.from_timeout(10),
+        lifecycle=ChatStreamLifecycle(),
+        config=BalancedWorkflowConfig.from_settings(settings),
+    )
+
+    return inputs, deps
+
+
+def test_standalone_graph_counts_transport_attempts_and_filters_answer(
+    transport: ProviderTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exercise real provider adapters with planner fallback and answer streaming."""
+
+    # Exercise both real provider adapters and the detached retrieval entry point.
+    # The malformed planner response spends the first request on a fallback.
+    body = TrackedBody(
+        iter(
+            [
+                transport.sse(),
+                transport.sse(content="Answer", finish="stop"),
+                transport.sse(usage=True),
+            ]
+        )
+    )
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        """Return malformed planner JSON first, then a valid SSE answer stream."""
+
+        if len(transport.requests) == 1:
+            return transport.complete("malformed JSON")
+
+        return httpx.Response(200, stream=body)
+
+    transport.handler = respond
+    read = MagicMock(return_value=[])
+    monkeypatch.setattr(detached, "run_bounded_read", read)
+
+    embedder = MagicMock(spec=EmbeddingGenerator)
+    embedder.embed_query.return_value = [1.0]
+
+    inputs, deps = graph_turn(transport, embedder)
+    parts = list(run_balanced_graph(build_balanced_graph(), inputs, deps))
+
+    assert len(transport.requests) == 2
+    assert body.closes == 1
+    embedder.embed_query.assert_called_once()
+    assert embedder.embed_query.call_args.args == ("Original question",)
+    read.assert_called_once()
+
+    events = [part["data"] for part in parts if part["type"] == "custom"]
+    assert [e["delta"] for e in events if e["kind"] == "answer_delta"] == ["Answer"]
+    assert [e["completion"] for e in events if e["kind"] == "completion"] == [
+        LLMStreamCompletion(transport.model, "stop", LLMUsage(8, 6, 14))
+    ]
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+def test_inflight_planning_releases_transport_on_cancel_or_generation_expiry(
+    transport: ProviderTransport, cancel: bool
+) -> None:
+    """Ensure in-flight planning closes its HTTP transport on cancel or budget expiry."""
+
+    body = TricklingBody(b" ")
+
+    async def respond(_request: httpx.Request) -> httpx.Response:
+        """Serve an open trickling JSON stream to simulate an in-flight request."""
+
+        return httpx.Response(
+            200, headers={"content-type": "application/json"}, stream=body
+        )
+
+    transport.async_handler = respond
+    embedder = MagicMock(spec=EmbeddingGenerator)
+    inputs, deps = graph_turn(transport, embedder)
+    graph = build_balanced_graph()
+
+    # Cancellation must interrupt the request well before its stage timeout.
+    if cancel:
+        deps = replace(deps, config=replace(deps.config, planner_timeout_seconds=5))
+    else:
+        deps = replace(deps, deadline=WorkflowDeadline.from_timeout(0.6))
+
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(list, run_balanced_graph(graph, inputs, deps))
+        assert body.started.wait(2)
+
+        if cancel:
+            assert deps.lifecycle.request_cancel()
+
+        with pytest.raises(CancelledError if cancel else TimeoutError):
+            pending.result(timeout=1)
+
+        assert pending.done() and body.closed.is_set()
+
+    assert len(transport.requests) == 1
+    embedder.embed_query.assert_not_called()

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from uuid import UUID
 
@@ -14,10 +15,15 @@ from app.core.exceptions import (
 )
 from app.db.models import KnowledgeBase, OutboxEvent, Project
 from app.db.models.enums import OutboxEventType
+from app.modules.projects.schemas import (
+    PROJECT_DESCRIPTION_MAX_LENGTH,
+    PROJECT_NAME_MAX_LENGTH,
+)
 from app.repositories.knowledge_base import KnowledgeBaseRepository
 from app.repositories.project import ProjectRepository
 
 logger = logging.getLogger(__name__)
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 class ProjectService:
@@ -36,9 +42,26 @@ class ProjectService:
 
     @staticmethod
     def _normalize_name(name: str) -> str:
-        normalized = name.strip()
+        normalized = _WHITESPACE_RE.sub(" ", name.strip())
         if not normalized:
             raise ValidationException("Project name cannot be blank")
+        if len(normalized) > PROJECT_NAME_MAX_LENGTH:
+            raise ValidationException(
+                f"Project name must be {PROJECT_NAME_MAX_LENGTH} characters or less"
+            )
+        return normalized
+
+    @staticmethod
+    def _normalize_description(description: str | None) -> str | None:
+        if description is None:
+            return None
+        normalized = description.strip()
+        if not normalized:
+            return None
+        if len(normalized) > PROJECT_DESCRIPTION_MAX_LENGTH:
+            raise ValidationException(
+                f"Project description must be {PROJECT_DESCRIPTION_MAX_LENGTH} characters or less"
+            )
         return normalized
 
     def _get_project(self, *, user_id: UUID, project_id: UUID) -> Project:
@@ -58,12 +81,13 @@ class ProjectService:
         description: str | None,
     ) -> Project:
         normalized_name = self._normalize_name(name)
+        normalized_description = self._normalize_description(description)
         try:
             project = self._project_repository.create(
                 Project(
                     user_id=user_id,
                     name=normalized_name,
-                    description=description,
+                    description=normalized_description,
                 )
             )
             self._project_repository.flush()
@@ -121,7 +145,7 @@ class ProjectService:
                 raise ValidationException(
                     "Project description must be a string or null"
                 )
-            project.description = raw_description
+            project.description = self._normalize_description(raw_description)
         try:
             self._db.commit()
         except IntegrityError as exc:

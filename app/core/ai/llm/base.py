@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 
 from pydantic import BaseModel
 
+from app.core.ai._deadline_transport import ProviderRequestLifecycle
 from app.core.ai.llm.models import ChatMessage, LLMResponse, LLMStream
 
 
@@ -28,6 +29,7 @@ class LLMProvider(ABC):
         *,
         timeout_seconds: float,
         max_output_tokens: int,
+        lifecycle: ProviderRequestLifecycle | None = None,
     ) -> T:
         """Validate a structured response from one attempt with an absolute I/O deadline."""
         raise NotImplementedError

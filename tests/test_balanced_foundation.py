@@ -7,7 +7,6 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.ai.llm.base import LLMProvider
 from app.core.ai.workflow import (
     BalancedWorkflowConfig,
@@ -15,6 +14,7 @@ from app.core.ai.workflow import (
     ChatEffort,
     WorkflowDeadline,
     WorkflowLifecycle,
+    WorkflowRetriever,
 )
 from app.core.config import Settings
 from app.modules.chat.streaming import ChatStreamLifecycle
@@ -117,7 +117,7 @@ def test_workflow_dependencies_and_lifecycle_contract() -> None:
     config = BalancedWorkflowConfig.from_settings(app_settings)
     lifecycle = ChatStreamLifecycle()
     provider = MagicMock(spec=LLMProvider)
-    embedder = MagicMock(spec=EmbeddingGenerator)
+    retrieve = MagicMock(spec=WorkflowRetriever)
     deadline = WorkflowDeadline.from_timeout(120.0, now=500.0)
     asst_id = uuid4()
 
@@ -126,7 +126,7 @@ def test_workflow_dependencies_and_lifecycle_contract() -> None:
         lifecycle=cast(WorkflowLifecycle, lifecycle),
         deadline=deadline,
         assistant_message_id=asst_id,
-        embedding_generator=embedder,
+        retrieve=retrieve,
         config=config,
     )
 

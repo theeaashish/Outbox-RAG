@@ -49,6 +49,12 @@ class LLMStreamCompletion:
     finish_reason: str
     usage: LLMUsage | None
 
+    @property
+    def successful(self) -> bool:
+        """Return True when the stream ended with a normal finish reason."""
+
+        return self.finish_reason in {"stop", "length"}
+
 
 type LLMStreamEvent = LLMStreamDelta | LLMStreamCompletion
 

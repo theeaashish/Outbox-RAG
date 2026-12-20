@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from sqlalchemy import Table, create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.core.ai._deadline_transport import ProviderRequestLifecycle
 from app.core.ai.context.models import AssembledContext
 from app.core.ai.llm.base import LLMProvider
 from app.core.ai.llm.models import (
@@ -62,6 +63,7 @@ class _TitleOnlyProvider(LLMProvider):
         *,
         timeout_seconds: float,
         max_output_tokens: int,
+        lifecycle: ProviderRequestLifecycle | None = None,
     ) -> T:
         raise NotImplementedError
 

@@ -567,19 +567,26 @@ def test_controller_stream_ag_ui_message_idle_timeout():
     asyncio.run(_test())
 
 
-def test_controller_stream_ag_ui_message_output_limit():
+@pytest.mark.parametrize("by_code", [True, False])
+def test_controller_stream_ag_ui_message_output_limit(by_code: bool):
     async def _test():
         prepared = _make_dummy_prepared()
 
         class _OutputLimitStream:
             def __init__(self):
                 self.snapshot = MagicMock()
-                self.snapshot.cancel_reason = ChatStreamCancelReason.OUTPUT_LIMIT
+                self.snapshot.cancel_reason = (
+                    None if by_code else ChatStreamCancelReason.OUTPUT_LIMIT
+                )
 
             def __iter__(self):
                 return self
 
             def __next__(self):
+                if by_code:
+                    raise AIServiceException(
+                        "LLM response exceeded output limit", code="OUTPUT_LIMIT"
+                    )
                 raise AIServiceException("LLM response exceeded output limit")
 
             def request_cancel(self, reason):

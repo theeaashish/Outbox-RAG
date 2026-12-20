@@ -207,7 +207,10 @@ async def _stream_loop[T](
     except AIServiceException as exc:
         if not terminal_emitted:
             terminal_emitted = True
-            if stream.snapshot.cancel_reason == ChatStreamCancelReason.OUTPUT_LIMIT:
+            if (
+                exc.code == "OUTPUT_LIMIT"
+                or stream.snapshot.cancel_reason == ChatStreamCancelReason.OUTPUT_LIMIT
+            ):
                 for item in sink.on_error(
                     code="OUTPUT_LIMIT",
                     message="Assistant response exceeded the output limit",

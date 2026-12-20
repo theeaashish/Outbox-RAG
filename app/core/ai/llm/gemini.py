@@ -16,7 +16,10 @@ from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, System
 from langchain_google_genai import ChatGoogleGenerativeAI
 from pydantic import BaseModel, SecretStr
 
-from app.core.ai._deadline_transport import ProviderRequestDeadline
+from app.core.ai._deadline_transport import (
+    ProviderRequestDeadline,
+    ProviderRequestLifecycle,
+)
 from app.core.ai._gemini_transport import (
     create_bounded_gemini_client,
     gemini_request_http_options,
@@ -158,6 +161,7 @@ class GeminiLLMProvider(LLMProvider):
         *,
         timeout_seconds: float,
         max_output_tokens: int,
+        lifecycle: ProviderRequestLifecycle | None = None,
     ) -> T:
         contents, config = self._bounded_request(
             messages, timeout_seconds, max_output_tokens
@@ -167,7 +171,7 @@ class GeminiLLMProvider(LLMProvider):
         config.response_json_schema = schema.model_json_schema()
 
         try:
-            with ProviderRequestDeadline(timeout_seconds).activate():
+            with ProviderRequestDeadline(timeout_seconds).activate(lifecycle):
                 response = self._bounded_client.models.generate_content(
                     model=self._model_name, contents=contents, config=config
                 )

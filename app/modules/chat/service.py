@@ -23,6 +23,7 @@ from app.core.ai.llm.models import (
     LLMStreamDelta,
     LLMUsage,
 )
+from app.core.ai.llm.validation import AnswerStreamValidator
 from app.core.ai.prompting.base import PromptBuilder
 from app.core.ai.prompting.conversational import ConversationalPromptBuilder
 from app.core.ai.routing.models import ConversationMode, QueryRoutingDecision
@@ -195,8 +196,6 @@ class ChatEventStream:
 
 class ChatService:
     """Application service responsible for synchronous and streaming RAG turns."""
-
-    _SUCCESSFUL_STREAM_FINISH_REASONS = frozenset({"stop", "length"})
 
     def __init__(
         self,
@@ -724,8 +723,7 @@ class ChatService:
 
         def events() -> Iterator[ChatStreamEvent]:
             content_parts: list[str] = []
-            buffered_characters = 0
-            completion: LLMStreamCompletion | None = None
+            validator = AnswerStreamValidator(self._stream_max_buffered_characters)
             delta_count = 0
             generation_started_at = perf_counter()
             first_token_at: float | None = None
@@ -770,22 +768,16 @@ class ChatService:
                         if not lifecycle.accepts_provider_output():
                             return
 
-                        if completion is not None:
-                            raise AIServiceException(
-                                "LLM emitted content after completion"
-                            )
-
-                        new_size = buffered_characters + len(event.content)
-                        if new_size > self._stream_max_buffered_characters:
-                            lifecycle.request_cancel(
-                                ChatStreamCancelReason.OUTPUT_LIMIT
-                            )
-                            raise AIServiceException(
-                                "LLM response exceeded output limit"
-                            )
+                        try:
+                            validator.add_delta(event.content)
+                        except AIServiceException as exc:
+                            if exc.code == "OUTPUT_LIMIT":
+                                lifecycle.request_cancel(
+                                    ChatStreamCancelReason.OUTPUT_LIMIT
+                                )
+                            raise
 
                         content_parts.append(event.content)
-                        buffered_characters = new_size
                         delta_count += 1
 
                         if first_token_at is None:
@@ -833,29 +825,17 @@ class ChatService:
                         continue
 
                     if isinstance(event, LLMStreamCompletion):
-                        if completion is not None:
-                            raise AIServiceException(
-                                "LLM emitted multiple completion events"
-                            )
+                        validator.add_completion(event)
                         if not lifecycle.accept_provider_completion():
                             return
-                        completion = event
-                        continue
-
-                if completion is None:
-                    if not lifecycle.accepts_provider_output():
-                        return
-                    raise AIServiceException("LLM stream ended without completion")
 
                 if (
-                    completion.finish_reason
-                    not in self._SUCCESSFUL_STREAM_FINISH_REASONS
+                    validator.completion is None
+                    and not lifecycle.accepts_provider_output()
                 ):
-                    raise AIServiceException("LLM stream ended unsuccessfully")
-
-                assistant_content = self._normalize_assistant_content(
-                    content="".join(content_parts),
-                )
+                    return
+                completion = validator.finish()
+                assistant_content = "".join(content_parts).strip()
 
                 lifecycle.begin_validation()
                 format_deviations = 0
@@ -943,7 +923,7 @@ class ChatService:
                         "model": completion.model,
                         "finish_reason": completion.finish_reason,
                         "delta_count": delta_count,
-                        "streamed_characters": buffered_characters,
+                        "streamed_characters": validator.characters,
                         "retrieved_count": retrieved_count,
                         "cited_count": cited_count,
                         "citation_format_deviations": format_deviations,
@@ -1001,7 +981,7 @@ class ChatService:
                             if snapshot.cancel_reason
                             else None,
                             "delta_count": delta_count,
-                            "streamed_characters": buffered_characters,
+                            "streamed_characters": validator.characters,
                         },
                     )
                     return
@@ -1013,7 +993,7 @@ class ChatService:
                         "conversation_id": str(prepared.conversation_id),
                         "knowledge_base_id": str(prepared.knowledge_base_id),
                         "delta_count": delta_count,
-                        "streamed_characters": buffered_characters,
+                        "streamed_characters": validator.characters,
                     },
                 )
                 raise
