@@ -7,6 +7,7 @@ from app.core.ai.chunking.recursive import DocumentAwareChunker
 from app.core.ai.context.assembler import ContextAssembler
 from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.ai.embeddings.gemini import GeminiEmbeddingGenerator
+from app.core.ai.embeddings.jina import JinaEmbeddingGenerator
 from app.core.ai.llm.base import LLMProvider
 from app.core.ai.llm.gemini import GeminiLLMProvider
 from app.core.ai.llm.groq import GroqLLMProvider
@@ -18,7 +19,7 @@ from app.core.ai.routing.router import QueryRouter
 from app.core.ai.title_generator import ConversationTitleGenerator
 from app.core.auth.passwords import PasswordHasherService
 from app.core.auth.session import SessionTokenService
-from app.core.config import StorageBackend, settings
+from app.core.config import EmbeddingProvider, StorageBackend, settings
 from app.core.document.hasher import FileHasher
 from app.core.document.normalizer import DocumentNormalizer
 from app.core.document.parsers.registry import DocumentParserRegistry
@@ -43,7 +44,11 @@ get_text_chunker = get_document_chunker
 @lru_cache
 def get_embedding_generator() -> EmbeddingGenerator:
     """Return the application's embedding generator"""
-    return GeminiEmbeddingGenerator()
+    if settings.embedding_provider == EmbeddingProvider.JINA:
+        return JinaEmbeddingGenerator()
+    if settings.embedding_provider == EmbeddingProvider.GEMINI:
+        return GeminiEmbeddingGenerator()
+    raise RuntimeError(f"Unsupported embedding provider: {settings.embedding_provider}")
 
 
 @lru_cache

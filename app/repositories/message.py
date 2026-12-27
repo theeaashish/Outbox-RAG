@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select, tuple_
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.pagination import CursorPage, CursorPosition
@@ -105,30 +105,16 @@ class MessageRepository(BaseRepository[Message]):
     ) -> CursorPage[Message]:
         """Return a stable newest-first keyset page of conversation messages."""
 
-        filters = [
-            Message.conversation_id == conversation_id,
-            Message.created_at <= snapshot_timestamp,
-        ]
+        filters = [Message.conversation_id == conversation_id]
+        # Match the composite index. Put the cursor before the snapshot bound
+        # so SQLite seeks to the cursor instead of scanning from the snapshot.
+        position = tuple_(Message.created_at, Message.id)
         if after is not None:
-            filters.append(
-                or_(
-                    Message.created_at < after.created_at,
-                    and_(
-                        Message.created_at == after.created_at,
-                        Message.id < after.entity_id,
-                    ),
-                )
-            )
+            filters.append(position < (after.created_at, after.entity_id))
         if before is not None:
-            filters.append(
-                or_(
-                    Message.created_at > before.created_at,
-                    and_(
-                        Message.created_at == before.created_at,
-                        Message.id > before.entity_id,
-                    ),
-                )
-            )
+            filters.append(position > (before.created_at, before.entity_id))
+
+        filters.append(Message.created_at <= snapshot_timestamp)
 
         descending = before is None
         ordering = (

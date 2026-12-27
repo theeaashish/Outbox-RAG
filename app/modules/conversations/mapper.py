@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from datetime import UTC
 from uuid import UUID
 
 from app.core.pagination import CursorCodec, CursorPage, CursorResource
@@ -117,8 +118,9 @@ def to_conversation_cursor_page_response(
     *,
     page: CursorPage[Conversation],
     page_size: int,
-    knowledge_base_id: UUID,
+    scope_id: UUID,
     cursor_codec: CursorCodec,
+    resource: CursorResource = CursorResource.CONVERSATIONS,
 ) -> ConversationCursorPageResponse:
     """Map a conversation keyset page to the v2 API contract."""
 
@@ -127,8 +129,8 @@ def to_conversation_cursor_page_response(
         page_info=_to_page_info(
             page=page,
             page_size=page_size,
-            resource=CursorResource.CONVERSATIONS,
-            scope_id=knowledge_base_id,
+            resource=resource,
+            scope_id=scope_id,
             cursor_codec=cursor_codec,
         ),
     )
@@ -181,10 +183,15 @@ def _to_page_info[ModelT: Conversation | Message](
         )
 
     def encode(item: ModelT) -> str:
+        # SQLite returns naive UTC timestamps. Avoid shifting cursor boundaries
+        # by the application host's local UTC offset.
+        created_at = item.created_at
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
         return cursor_codec.encode(
             resource=resource,
             scope_id=scope_id,
-            created_at=item.created_at,
+            created_at=created_at,
             entity_id=item.id,
             snapshot_timestamp=page.snapshot_timestamp,
         )

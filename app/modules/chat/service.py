@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator
+from asyncio import CancelledError
+from collections.abc import Callable, Generator, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from contextlib import closing
+from contextvars import copy_context
+from dataclasses import dataclass, field, replace
 from threading import Lock
-from time import perf_counter
+from time import monotonic
 from uuid import UUID, uuid4
 
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
@@ -18,27 +21,46 @@ from app.core.ai.llm.base import LLMProvider
 from app.core.ai.llm.message_adapter import to_chat_message
 from app.core.ai.llm.models import (
     ChatMessage,
-    LLMStream,
     LLMStreamCompletion,
     LLMStreamDelta,
-    LLMUsage,
 )
+from app.core.ai.llm.validation import AnswerStreamValidator
 from app.core.ai.prompting.base import PromptBuilder
 from app.core.ai.prompting.conversational import ConversationalPromptBuilder
 from app.core.ai.routing.models import ConversationMode, QueryRoutingDecision
 from app.core.ai.routing.router import QueryRouter
 from app.core.ai.title_generator import ConversationTitleGenerator, fallback_title
+from app.core.ai.workflow.models import (
+    BalancedWorkflowConfig,
+    BalancedWorkflowDependencies,
+    ChatEffort,
+    WorkflowRetriever,
+)
+from app.core.ai.workflow.state import BalancedRagInput
 from app.core.config import settings
 from app.core.exceptions import (
     AIServiceException,
     CitationValidationException,
     DatabaseException,
+    FinalizationTimeout,
     ResourceNotFoundException,
+    ValidationException,
 )
+from app.db.bounded_finalization import FinalizationBudget, run_finalization
 from app.db.classification import is_unique_constraint_violation
 from app.db.models import Conversation, Message, MessageSource
 from app.db.models.enums import MessageRole
 from app.db.session import managed_session
+from app.modules.chat.balanced import balanced_events
+from app.modules.chat.events import (
+    ChatStreamCitations,
+    ChatStreamComplete,
+    ChatStreamConversationTitle,
+    ChatStreamEvent,
+    ChatStreamEventType,
+    ChatStreamMetadata,
+    ChatStreamToken,
+)
 from app.modules.chat.streaming import (
     ChatStreamCancelReason,
     ChatStreamLifecycle,
@@ -69,7 +91,7 @@ class ChatTurnResult:
 
 @dataclass(frozen=True, slots=True)
 class PreparedChatTurn:
-    """Validated, prompt-ready chat work with no active DB transaction."""
+    """Validated chat input. Balanced knowledge turns build their prompt later."""
 
     conversation_id: UUID
     knowledge_base_id: UUID
@@ -77,68 +99,40 @@ class PreparedChatTurn:
     user_message_id: UUID
     user_content: str
     context: AssembledContext | None
-    prompt: list[ChatMessage]
     routing: QueryRoutingDecision
     assistant_message_id: UUID
     llm_provider: LLMProvider | None = None
     should_generate_title: bool = False
+    prompt: list[ChatMessage] = field(default_factory=list)
+    effort: ChatEffort = ChatEffort.FAST
+    history: list[ChatMessage] = field(default_factory=list)
+    model_id: str | None = None
+
+    @property
+    def uses_graph(self) -> bool:
+        """Return True when this turn executes through the Balanced LangGraph."""
+
+        return (
+            self.effort == ChatEffort.BALANCED
+            and self.routing.mode == ConversationMode.KNOWLEDGE
+        )
 
 
-from enum import StrEnum
+@dataclass(slots=True)
+class _StreamAnswer:
+    """Only answer text and evidence from this turn can reach persistence."""
 
-
-@dataclass(frozen=True, slots=True)
-class ChatStreamMetadata:
-    conversation_id: UUID
-    source_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class ChatStreamCitations:
     context: AssembledContext | None
+    validator: AnswerStreamValidator
+    started_at: float
+    parts: list[str] = field(default_factory=list)
+    first_token_ms: int | None = None
 
+    @property
+    def content(self) -> str:
+        """Return the trimmed accumulated answer text."""
 
-@dataclass(frozen=True, slots=True)
-class ChatStreamToken:
-    delta: str
-
-
-@dataclass(frozen=True, slots=True)
-class ChatStreamComplete:
-    assistant_message: Message
-    context: AssembledContext | None
-    model: str
-    finish_reason: str
-    usage: LLMUsage | None
-
-
-@dataclass(frozen=True, slots=True)
-class ChatStreamConversationTitle:
-    conversation_id: UUID
-    title: str
-
-
-class ChatStreamEventType(StrEnum):
-    METADATA = "metadata"
-    CITATIONS = "citations"
-    TOKEN = "token"
-    CONVERSATION_TITLE = "conversation.title"
-    COMPLETE = "complete"
-
-
-type ChatStreamPayload = (
-    ChatStreamMetadata
-    | ChatStreamCitations
-    | ChatStreamToken
-    | ChatStreamConversationTitle
-    | ChatStreamComplete
-)
-
-
-@dataclass(frozen=True, slots=True)
-class ChatStreamEvent:
-    type: ChatStreamEventType
-    payload: ChatStreamPayload
+        return "".join(self.parts).strip()
 
 
 class ChatEventStream:
@@ -163,7 +157,10 @@ class ChatEventStream:
             if self._closed:
                 raise StopIteration
             try:
-                return next(self._events)
+                event = next(self._events)
+                if self._lifecycle.balanced and event.is_progress:
+                    self._lifecycle.record_progress()
+                return event
             except StopIteration:
                 self._closed = True
                 raise
@@ -196,8 +193,6 @@ class ChatEventStream:
 class ChatService:
     """Application service responsible for synchronous and streaming RAG turns."""
 
-    _SUCCESSFUL_STREAM_FINISH_REASONS = frozenset({"stop", "length"})
-
     def __init__(
         self,
         *,
@@ -214,6 +209,7 @@ class ChatService:
         retrieval_limit: int,
         similarity_threshold: float | None,
         stream_max_buffered_characters: int,
+        workflow_retriever: WorkflowRetriever | None = None,
         citation_validator: CitationValidator | None = None,
         citation_validation_strict: bool | None = None,
         llm_provider_factory: Callable[[str | None], LLMProvider] | None = None,
@@ -222,6 +218,7 @@ class ChatService:
         title_generation_timeout_seconds: float | None = None,
     ) -> None:
         self._db = db
+        self._workflow_retriever = workflow_retriever
         self._conversation_repository = conversation_repository
         self._message_repository = message_repository
         self._retrieval_service = retrieval_service
@@ -263,9 +260,10 @@ class ChatService:
         if not prepared.should_generate_title or self._title_generator is None:
             return None
 
-        deadline = perf_counter() + self._title_generation_timeout_seconds
+        deadline = monotonic() + self._title_generation_timeout_seconds
         try:
             future = _TITLE_EXECUTOR.submit(
+                copy_context().run,
                 self._title_generator.generate,
                 user_content=prepared.user_content,
             )
@@ -284,22 +282,29 @@ class ChatService:
         user_id: UUID,
         conversation_id: UUID,
         title: str,
+        budget: FinalizationBudget | None = None,
     ) -> str | None:
         """Persist generated title in an isolated transaction when still empty."""
 
+        def save(db: Session) -> str | None:
+            return ConversationRepository(db=db).set_title_if_empty(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                title=title,
+            )
+
         try:
+            if budget is not None:
+                return run_finalization(save, budget, write=True)
             with managed_session() as db:
-                repo = ConversationRepository(db=db)
-                persisted = repo.set_title_if_empty(
-                    user_id=user_id,
-                    conversation_id=conversation_id,
-                    title=title,
-                )
+                persisted = save(db)
                 if persisted is not None:
                     db.commit()
                 else:
                     db.rollback()
                 return persisted
+        except FinalizationTimeout:
+            raise
         except Exception:
             logger.warning(
                 "Failed to persist generated conversation title",
@@ -317,6 +322,7 @@ class ChatService:
         user_content: str,
         timeout_seconds: float,
         use_fallback: bool,
+        budget: FinalizationBudget | None = None,
     ) -> str | None:
         """Collect a finished or bounded title future and persist it atomically."""
 
@@ -336,6 +342,8 @@ class ChatService:
                     exc_info=True,
                 )
 
+        if budget:
+            budget.remaining()
         normalized = generated.strip() if generated else ""
         if not normalized:
             if not use_fallback:
@@ -351,6 +359,7 @@ class ChatService:
             user_id=user_id,
             conversation_id=conversation_id,
             title=normalized,
+            budget=budget,
         )
 
     def _get_provider(self, model: str | None = None) -> LLMProvider:
@@ -405,10 +414,17 @@ class ChatService:
         conversation_id: UUID,
         content: str,
         model: str | None = None,
+        effort: ChatEffort = ChatEffort.FAST,
     ) -> PreparedChatTurn:
         """Build a prompt and release read resources before provider work begins."""
 
-        preparation_started_at = perf_counter()
+        if effort == ChatEffort.BALANCED and not settings.balanced_enabled:
+            raise ValidationException("Balanced mode is not enabled yet")
+
+        if effort == ChatEffort.DEEP:
+            raise ValidationException("Deep research mode is not enabled yet")
+
+        preparation_started_at = monotonic()
         provider = self._get_provider(model)
 
         try:
@@ -438,6 +454,10 @@ class ChatService:
                     conversation=history,
                     user_query=content,
                 )
+            elif effort == ChatEffort.BALANCED:
+                # The graph retrieves evidence and builds the prompt after preparation.
+                context = None
+                prompt = []
             else:
                 retrieved_chunks = self._retrieval_service.retrieve(
                     user_id=user_id,
@@ -469,6 +489,7 @@ class ChatService:
         logger.info(
             "Chat turn prepared",
             extra={
+                "phase": "success",
                 "conversation_id": str(conversation_id),
                 "knowledge_base_id": str(knowledge_base_id),
                 "routing_mode": routing.mode.value,
@@ -478,7 +499,7 @@ class ChatService:
                 "context_count": 0 if context is None else len(context.chunks),
                 "retrieved_count": 0 if context is None else len(context.chunks),
                 "prompt_message_count": len(prompt),
-                "latency_ms": round((perf_counter() - preparation_started_at) * 1000),
+                "latency_ms": round((monotonic() - preparation_started_at) * 1000),
             },
         )
         return PreparedChatTurn(
@@ -493,6 +514,9 @@ class ChatService:
             assistant_message_id=uuid4(),
             llm_provider=provider,
             should_generate_title=should_generate_title,
+            effort=effort,
+            history=history,
+            model_id=model,
         )
 
     def _persist_user_message(
@@ -535,6 +559,37 @@ class ChatService:
             )
             raise DatabaseException("Failed to persist user message") from exc
 
+    @staticmethod
+    def _source_rows(
+        message_id: UUID, context: AssembledContext | None, cited_citations: set[int]
+    ) -> list[MessageSource]:
+        if context is None:
+            return []
+
+        seen: set[int] = set()
+        rows: list[MessageSource] = []
+        for chunk in context.chunks:
+            if chunk.citation in seen:
+                continue
+            seen.add(chunk.citation)
+            rows.append(
+                MessageSource(
+                    id=uuid4(),
+                    message_id=message_id,
+                    citation_number=chunk.citation,
+                    is_cited=chunk.citation in cited_citations,
+                    source_order=len(rows),
+                    document_id=chunk.document_id,
+                    document_chunk_id=chunk.chunk_id,
+                    document_name_snapshot=chunk.document_name,
+                    chunk_index_snapshot=chunk.chunk_index,
+                    retrieval_score=chunk.similarity,
+                    page_start_snapshot=chunk.page_start,
+                    page_end_snapshot=chunk.page_end,
+                )
+            )
+        return rows
+
     def _finalize_assistant_turn(
         self,
         *,
@@ -544,91 +599,76 @@ class ChatService:
         message_id: UUID,
         context: AssembledContext | None,
         cited_citations: set[int],
+        budget: FinalizationBudget | None = None,
     ) -> Message:
-        try:
-            with managed_session() as db:
-                conversation_repository = ConversationRepository(db=db)
-                message_repository = MessageRepository(db=db)
-                message_source_repository = MessageSourceRepository(db=db)
+        """Write once, then load the canonical answer and its ordered sources."""
 
-                if (
-                    conversation_repository.get_by_user_and_id(
-                        user_id=user_id,
-                        conversation_id=conversation_id,
-                    )
-                    is None
-                ):
-                    raise ResourceNotFoundException("Conversation not found")
+        def save(db: Session) -> None:
+            """Insert the assistant message and its source snapshot rows atomically."""
 
-                assistant_message = Message(
-                    id=message_id,
-                    role=MessageRole.ASSISTANT,
-                    content=assistant_content,
-                    conversation_id=conversation_id,
+            conversation = ConversationRepository(db=db).get_by_user_and_id(
+                user_id=user_id,
+                conversation_id=conversation_id,
+            )
+
+            if conversation is None:
+                raise ResourceNotFoundException("Conversation not found")
+
+            assistant_message = Message(
+                id=message_id,
+                role=MessageRole.ASSISTANT,
+                content=assistant_content,
+                conversation_id=conversation_id,
+            )
+            messages = MessageRepository(db=db)
+            messages.create(assistant_message)
+            messages.flush()
+
+            sources = self._source_rows(message_id, context, cited_citations)
+
+            if sources:
+                MessageSourceRepository(db=db).bulk_create(sources)
+
+        def reload(db: Session) -> Message:
+            """Reload and verify the persisted canonical assistant message and sources."""
+
+            message = MessageRepository(db=db).get_by_id_with_sources(message_id)
+
+            if message is None:
+                raise DatabaseException(
+                    "Failed to reload canonical assistant message after commit"
                 )
-                try:
-                    message_repository.create(assistant_message)
-                    message_repository.flush()
-                except IntegrityError as exc:
-                    db.rollback()
-                    if is_unique_constraint_violation(exc, "pk_messages"):
-                        existing = message_repository.get_by_id_with_sources(message_id)
-                        if (
-                            existing is not None
-                            and existing.conversation_id == conversation_id
-                            and existing.role == MessageRole.ASSISTANT
-                            and existing.content == assistant_content
-                        ):
-                            logger.info(
-                                "Assistant message finalization already completed by concurrent execution",
-                                extra={
-                                    "message_id": str(message_id),
-                                    "source_count": len(existing.sources),
-                                },
-                            )
-                            return existing
-                        raise DatabaseException(
-                            "Duplicate message ID conflict with invalid state or different conversation"
-                        )
+
+            if (
+                message.conversation_id != conversation_id
+                or message.role != MessageRole.ASSISTANT
+                or message.content != assistant_content
+            ):
+                raise DatabaseException(
+                    "Duplicate message ID conflict with invalid state or different conversation"
+                )
+
+            return message
+
+        try:
+            try:
+                if budget is not None:
+                    run_finalization(save, budget, write=True)
+                else:
+                    with managed_session() as db:
+                        save(db)
+                        db.commit()
+            except IntegrityError as exc:
+                if not is_unique_constraint_violation(exc, "pk_messages"):
                     raise
 
-                if context is not None and context.chunks:
-                    seen_citations: set[int] = set()
-                    sources_to_create: list[MessageSource] = []
-                    next_source_order = 0
-                    for chunk in context.chunks:
-                        if chunk.citation in seen_citations:
-                            continue
-                        seen_citations.add(chunk.citation)
+                # A concurrent writer used this ID. Only accept an exact match.
 
-                        sources_to_create.append(
-                            MessageSource(
-                                id=uuid4(),
-                                message_id=assistant_message.id,
-                                citation_number=chunk.citation,
-                                is_cited=chunk.citation in cited_citations,
-                                source_order=next_source_order,
-                                document_id=chunk.document_id,
-                                document_chunk_id=chunk.chunk_id,
-                                document_name_snapshot=chunk.document_name,
-                                chunk_index_snapshot=chunk.chunk_index,
-                                retrieval_score=chunk.similarity,
-                                page_start_snapshot=chunk.page_start,
-                                page_end_snapshot=chunk.page_end,
-                            )
-                        )
-                        next_source_order += 1
+            if budget is not None:
+                return run_finalization(reload, budget, write=False)
 
-                    if sources_to_create:
-                        message_source_repository.bulk_create(sources_to_create)
-
-                db.commit()
-                reloaded = message_repository.get_by_id_with_sources(message_id)
-                if reloaded is None:
-                    raise DatabaseException(
-                        "Failed to reload canonical assistant message after commit"
-                    )
-                return reloaded
+            with managed_session() as db:
+                return reload(db)
         except (ResourceNotFoundException, DatabaseException):
             raise
         except SQLAlchemyError as exc:
@@ -662,29 +702,9 @@ class ChatService:
                 content=llm_response.content
             )
 
-            if prepared.context is not None:
-                valid_citations = {chunk.citation for chunk in prepared.context.chunks}
-                validation = self._citation_validator.validate(
-                    content=assistant_content,
-                    valid_citations=valid_citations,
-                )
-                if not validation.is_valid:
-                    logger.warning(
-                        "Citation validation failed: LLM generated invalid citation IDs or malformed markers",
-                        extra={
-                            "conversation_id": str(prepared.conversation_id),
-                            "invalid_citations": validation.invalid_citations,
-                            "valid_citations": list(valid_citations),
-                        },
-                    )
-                    if self._citation_validation_strict:
-                        raise CitationValidationException(
-                            "Assistant response failed citation validation",
-                            invalid_citations=validation.invalid_citations,
-                        )
-                cited_citations = set(validation.cited_citations)
-            else:
-                cited_citations = set()
+            cited_citations, _ = self._validate_citations(
+                prepared, assistant_content, prepared.context
+            )
 
             assistant_message = self._finalize_assistant_turn(
                 user_id=prepared.user_id,
@@ -695,7 +715,7 @@ class ChatService:
                 cited_citations=cited_citations,
             )
             if title_task is not None:
-                remaining = max(0.0, title_task[1] - perf_counter())
+                remaining = max(0.0, title_task[1] - monotonic())
                 self._try_collect_and_persist_title(
                     future=title_task[0],
                     user_id=prepared.user_id,
@@ -704,6 +724,10 @@ class ChatService:
                     timeout_seconds=remaining,
                     use_fallback=True,
                 )
+            logger.info(
+                "Chat response saved",
+                extra={"phase": "success", "cited_count": len(cited_citations)},
+            )
             return ChatTurnResult(
                 assistant_message=assistant_message,
                 context=prepared.context,
@@ -713,317 +737,401 @@ class ChatService:
             if title_task is not None:
                 title_task[0].cancel()
 
-    def stream_prepared_turn(
+    def _validate_citations(
+        self, prepared: PreparedChatTurn, content: str, context: AssembledContext | None
+    ) -> tuple[set[int], int]:
+        """Validate inline citations against the assembled context chunks."""
+
+        if context is None:
+            return set(), 0
+
+        valid = {chunk.citation for chunk in context.chunks}
+        result = self._citation_validator.validate(
+            content=content, valid_citations=valid
+        )
+
+        if not result.is_valid:
+            logger.warning(
+                "Citation validation failed: LLM generated invalid citation IDs or malformed markers",
+                extra={
+                    "conversation_id": str(prepared.conversation_id),
+                    "invalid_citations": result.invalid_citations,
+                    "valid_citations": list(valid),
+                    "citation_format_deviations": result.format_deviations,
+                },
+            )
+
+            if self._citation_validation_strict:
+                raise CitationValidationException(
+                    "Assistant response failed citation validation",
+                    invalid_citations=result.invalid_citations,
+                )
+
+        return set(result.cited_citations), result.format_deviations
+
+    def _generate(
+        self, prepared: PreparedChatTurn, lifecycle: ChatStreamLifecycle
+    ) -> Generator[ChatStreamEvent | LLMStreamDelta | LLMStreamCompletion]:
+        """Yield generation events from either the direct provider or Balanced graph."""
+
+        provider = prepared.llm_provider or self._llm_provider
+
+        if not prepared.uses_graph:
+            stream = provider.stream(prepared.prompt)
+            lifecycle.register_provider_stream(stream)
+
+            try:
+                yield from stream
+            finally:
+                lifecycle.close_provider_stream()
+
+            return
+
+        if self._workflow_retriever is None:
+            raise RuntimeError("Balanced retrieval is not configured")
+
+        inputs = BalancedRagInput(
+            user_id=prepared.user_id,
+            knowledge_base_id=prepared.knowledge_base_id,
+            conversation_id=prepared.conversation_id,
+            model_id=prepared.model_id,
+            user_query=prepared.user_content,
+            history=prepared.history,
+        )
+        dependencies = BalancedWorkflowDependencies(
+            llm_provider=provider,
+            lifecycle=lifecycle,
+            deadline=lifecycle.start_generation().generation,
+            assistant_message_id=prepared.assistant_message_id,
+            retrieve=self._workflow_retriever,
+            config=replace(
+                BalancedWorkflowConfig.from_settings(settings),
+                stream_max_buffered_characters=self._stream_max_buffered_characters,
+            ),
+        )
+
+        yield from balanced_events(inputs, dependencies)
+
+    def _title_events(
         self,
-        *,
         prepared: PreparedChatTurn,
-    ) -> ChatEventStream:
+        task: tuple[Future[str], float],
+        budget: FinalizationBudget | None = None,
+    ) -> Iterator[ChatStreamEvent]:
+        """Collect and persist the conversation title within remaining bounds."""
+
+        future, deadline = task
+        remaining = min(1.5, max(0.0, deadline - monotonic()))
+
+        if budget is not None:
+            remaining = min(remaining, budget.remaining())
+
+        title = self._try_collect_and_persist_title(
+            future=future,
+            user_id=prepared.user_id,
+            conversation_id=prepared.conversation_id,
+            user_content=prepared.user_content,
+            timeout_seconds=remaining,
+            budget=budget,
+            use_fallback=True,
+        )
+
+        if title is not None:
+            yield ChatStreamEvent(
+                ChatStreamEventType.CONVERSATION_TITLE,
+                ChatStreamConversationTitle(prepared.conversation_id, title),
+            )
+
+    @staticmethod
+    def _log_first_token(prepared: PreparedChatTurn, ttft_ms: int) -> None:
+        """Log time to first answer token, warning when it exceeds the threshold."""
+
+        slow = ttft_ms >= settings.log_slow_first_token_ms
+
+        logger.log(
+            logging.WARNING if slow else logging.INFO,
+            "First chat token delayed" if slow else "First chat token received",
+            extra={
+                "conversation_id": str(prepared.conversation_id),
+                "knowledge_base_id": str(prepared.knowledge_base_id),
+                "phase": "success",
+                "time_to_first_token_ms": ttft_ms,
+            },
+        )
+
+    def stream_prepared_turn(self, *, prepared: PreparedChatTurn) -> ChatEventStream:
         """Stream one prepared turn and persist it only after valid completion."""
 
-        lifecycle = ChatStreamLifecycle()
-
-        def events() -> Iterator[ChatStreamEvent]:
-            content_parts: list[str] = []
-            buffered_characters = 0
-            completion: LLMStreamCompletion | None = None
-            delta_count = 0
-            generation_started_at = perf_counter()
-            first_token_at: float | None = None
-            provider_stream: LLMStream | None = None
-            title_task: tuple[Future[str], float] | None = None
-            title_resolved = False
-            try:
-                if not lifecycle.accepts_provider_output():
-                    return
-
-                yield ChatStreamEvent(
-                    type=ChatStreamEventType.METADATA,
-                    payload=ChatStreamMetadata(
-                        conversation_id=prepared.conversation_id,
-                        source_count=0
-                        if prepared.context is None
-                        else len(prepared.context.chunks),
-                    ),
-                )
-
-                if not lifecycle.accepts_provider_output():
-                    return
-
-                yield ChatStreamEvent(
-                    type=ChatStreamEventType.CITATIONS,
-                    payload=ChatStreamCitations(context=prepared.context),
-                )
-
-                if not lifecycle.accepts_provider_output():
-                    return
-
-                title_task = self._start_title_generation(prepared=prepared)
-                provider = prepared.llm_provider or self._llm_provider
-                provider_stream = provider.stream(prepared.prompt)
-                lifecycle.register_provider_stream(provider_stream)
-
-                for event in provider_stream:
-                    if isinstance(event, LLMStreamDelta):
-                        if not event.content:
-                            continue
-
-                        if not lifecycle.accepts_provider_output():
-                            return
-
-                        if completion is not None:
-                            raise AIServiceException(
-                                "LLM emitted content after completion"
-                            )
-
-                        new_size = buffered_characters + len(event.content)
-                        if new_size > self._stream_max_buffered_characters:
-                            lifecycle.request_cancel(
-                                ChatStreamCancelReason.OUTPUT_LIMIT
-                            )
-                            raise AIServiceException(
-                                "LLM response exceeded output limit"
-                            )
-
-                        content_parts.append(event.content)
-                        buffered_characters = new_size
-                        delta_count += 1
-
-                        if first_token_at is None:
-                            first_token_at = perf_counter()
-                            ttft_ms = round(
-                                (first_token_at - generation_started_at) * 1000
-                            )
-                            logger.info(
-                                "First chat token received",
-                                extra={
-                                    "conversation_id": str(prepared.conversation_id),
-                                    "knowledge_base_id": str(
-                                        prepared.knowledge_base_id
-                                    ),
-                                    "time_to_first_token_ms": ttft_ms,
-                                },
-                            )
-
-                        yield ChatStreamEvent(
-                            type=ChatStreamEventType.TOKEN,
-                            payload=ChatStreamToken(delta=event.content),
-                        )
-                        if (
-                            title_task is not None
-                            and not title_resolved
-                            and title_task[0].done()
-                        ):
-                            title_resolved = True
-                            persisted_title = self._try_collect_and_persist_title(
-                                future=title_task[0],
-                                user_id=prepared.user_id,
-                                conversation_id=prepared.conversation_id,
-                                user_content=prepared.user_content,
-                                timeout_seconds=0.0,
-                                use_fallback=True,
-                            )
-                            if persisted_title is not None:
-                                yield ChatStreamEvent(
-                                    type=ChatStreamEventType.CONVERSATION_TITLE,
-                                    payload=ChatStreamConversationTitle(
-                                        conversation_id=prepared.conversation_id,
-                                        title=persisted_title,
-                                    ),
-                                )
-                        continue
-
-                    if isinstance(event, LLMStreamCompletion):
-                        if completion is not None:
-                            raise AIServiceException(
-                                "LLM emitted multiple completion events"
-                            )
-                        if not lifecycle.accept_provider_completion():
-                            return
-                        completion = event
-                        continue
-
-                if completion is None:
-                    if not lifecycle.accepts_provider_output():
-                        return
-                    raise AIServiceException("LLM stream ended without completion")
-
-                if (
-                    completion.finish_reason
-                    not in self._SUCCESSFUL_STREAM_FINISH_REASONS
-                ):
-                    raise AIServiceException("LLM stream ended unsuccessfully")
-
-                assistant_content = self._normalize_assistant_content(
-                    content="".join(content_parts),
-                )
-
-                lifecycle.begin_validation()
-                format_deviations = 0
-                if prepared.context is not None:
-                    valid_citations = {
-                        chunk.citation for chunk in prepared.context.chunks
-                    }
-                    validation = self._citation_validator.validate(
-                        content=assistant_content,
-                        valid_citations=valid_citations,
-                    )
-                    format_deviations = validation.format_deviations
-                    if not validation.is_valid:
-                        logger.warning(
-                            "Citation validation failed: LLM generated invalid citation IDs or malformed markers",
-                            extra={
-                                "conversation_id": str(prepared.conversation_id),
-                                "invalid_citations": validation.invalid_citations,
-                                "valid_citations": list(valid_citations),
-                                "citation_format_deviations": format_deviations,
-                            },
-                        )
-                        if self._citation_validation_strict:
-                            lifecycle.mark_failed()
-                            raise CitationValidationException(
-                                "Assistant response failed citation validation",
-                                invalid_citations=validation.invalid_citations,
-                            )
-                    cited_citations = set(validation.cited_citations)
-                else:
-                    cited_citations = set()
-
-                lifecycle.begin_finalization()
-                persistence_started_at = perf_counter()
-                try:
-                    assistant_message = self._finalize_assistant_turn(
-                        user_id=prepared.user_id,
-                        conversation_id=prepared.conversation_id,
-                        assistant_content=assistant_content,
-                        message_id=prepared.assistant_message_id,
-                        context=prepared.context,
-                        cited_citations=cited_citations,
-                    )
-                except Exception:
-                    lifecycle.mark_failed()
-                    raise
-
-                lifecycle.mark_assistant_durable()
-
-                if title_task is not None and not title_resolved:
-                    title_resolved = True
-                    remaining = min(1.5, max(0.0, title_task[1] - perf_counter()))
-                    persisted_title = self._try_collect_and_persist_title(
-                        future=title_task[0],
-                        user_id=prepared.user_id,
-                        conversation_id=prepared.conversation_id,
-                        user_content=prepared.user_content,
-                        timeout_seconds=remaining,
-                        use_fallback=True,
-                    )
-                    if persisted_title is not None:
-                        yield ChatStreamEvent(
-                            type=ChatStreamEventType.CONVERSATION_TITLE,
-                            payload=ChatStreamConversationTitle(
-                                conversation_id=prepared.conversation_id,
-                                title=persisted_title,
-                            ),
-                        )
-
-                lifecycle.mark_done()
-
-                retrieved_count = (
-                    0 if prepared.context is None else len(prepared.context.chunks)
-                )
-                cited_count = sum(1 for s in assistant_message.sources if s.is_cited)
-
-                logger.info(
-                    "Chat stream completed",
-                    extra={
-                        "conversation_id": str(prepared.conversation_id),
-                        "knowledge_base_id": str(prepared.knowledge_base_id),
-                        "routing_mode": prepared.routing.mode.value,
-                        "routing_reason": prepared.routing.reason.value,
-                        "routing_rule": prepared.routing.rule,
-                        "model": completion.model,
-                        "finish_reason": completion.finish_reason,
-                        "delta_count": delta_count,
-                        "streamed_characters": buffered_characters,
-                        "retrieved_count": retrieved_count,
-                        "cited_count": cited_count,
-                        "citation_format_deviations": format_deviations,
-                        "time_to_first_token_ms": (
-                            None
-                            if first_token_at is None
-                            else round((first_token_at - generation_started_at) * 1000)
-                        ),
-                        "generation_latency_ms": round(
-                            (persistence_started_at - generation_started_at) * 1000
-                        ),
-                        "persistence_latency_ms": round(
-                            (perf_counter() - persistence_started_at) * 1000
-                        ),
-                        "prompt_tokens": (
-                            None
-                            if completion.usage is None
-                            else completion.usage.prompt_tokens
-                        ),
-                        "completion_tokens": (
-                            None
-                            if completion.usage is None
-                            else completion.usage.completion_tokens
-                        ),
-                        "total_tokens": (
-                            None
-                            if completion.usage is None
-                            else completion.usage.total_tokens
-                        ),
-                    },
-                )
-
-                yield ChatStreamEvent(
-                    type=ChatStreamEventType.COMPLETE,
-                    payload=ChatStreamComplete(
-                        assistant_message=assistant_message,
-                        context=prepared.context,
-                        model=completion.model,
-                        finish_reason=completion.finish_reason,
-                        usage=completion.usage,
-                    ),
-                )
-            except Exception:
-                snapshot = lifecycle.snapshot
-                if (
-                    snapshot.state == ChatStreamState.CANCELLED
-                    and snapshot.cancel_reason != ChatStreamCancelReason.OUTPUT_LIMIT
-                ):
-                    logger.info(
-                        "Chat stream cancelled",
-                        extra={
-                            "conversation_id": str(prepared.conversation_id),
-                            "knowledge_base_id": str(prepared.knowledge_base_id),
-                            "cancel_reason": snapshot.cancel_reason.value
-                            if snapshot.cancel_reason
-                            else None,
-                            "delta_count": delta_count,
-                            "streamed_characters": buffered_characters,
-                        },
-                    )
-                    return
-
-                lifecycle.mark_failed()
-                logger.warning(
-                    "Chat stream abandoned",
-                    extra={
-                        "conversation_id": str(prepared.conversation_id),
-                        "knowledge_base_id": str(prepared.knowledge_base_id),
-                        "delta_count": delta_count,
-                        "streamed_characters": buffered_characters,
-                    },
-                )
-                raise
-            finally:
-                if title_task is not None:
-                    title_task[0].cancel()
-                if provider_stream is not None:
-                    provider_stream.close()
+        lifecycle = ChatStreamLifecycle(balanced=prepared.uses_graph)
 
         return ChatEventStream(
-            events=events(),
-            lifecycle=lifecycle,
+            events=self._stream_events(prepared, lifecycle), lifecycle=lifecycle
+        )
+
+    def _stream_events(
+        self, prepared: PreparedChatTurn, lifecycle: ChatStreamLifecycle
+    ) -> Iterator[ChatStreamEvent]:
+        """Coordinate metadata, generation, cancellation, and shared finalization."""
+
+        started_at = (
+            lifecycle.start_generation().started_at
+            if prepared.uses_graph
+            else monotonic()
+        )
+        answer = _StreamAnswer(
+            prepared.context,
+            AnswerStreamValidator(self._stream_max_buffered_characters),
+            started_at,
+        )
+        title_task = None
+
+        try:
+            if not lifecycle.accepts_provider_output():
+                return
+
+            count = len(answer.context.chunks) if answer.context else 0
+
+            yield ChatStreamEvent(
+                ChatStreamEventType.METADATA,
+                ChatStreamMetadata(
+                    prepared.conversation_id, None if prepared.uses_graph else count
+                ),
+            )
+
+            if not lifecycle.accepts_provider_output():
+                return
+
+            if not prepared.uses_graph:
+                yield ChatStreamEvent(
+                    ChatStreamEventType.CITATIONS, ChatStreamCitations(answer.context)
+                )
+
+            if not lifecycle.accepts_provider_output():
+                return
+
+            title_task = self._start_title_generation(prepared=prepared)
+
+            with closing(self._generate(prepared, lifecycle)) as generation:
+                for event in generation:
+                    # Direct streams still validate extra provider events after completion.
+                    if (
+                        answer.validator.completion is None
+                        and not lifecycle.accepts_provider_output()
+                    ):
+                        return
+
+                    if isinstance(event, ChatStreamEvent):
+                        if isinstance(event.payload, ChatStreamCitations):
+                            answer.context = event.payload.context
+
+                        yield event
+
+                    elif isinstance(event, LLMStreamCompletion):
+                        answer.validator.add_completion(event)
+
+                        if (
+                            not prepared.uses_graph
+                            and not lifecycle.accept_provider_completion()
+                        ):
+                            return
+
+                    elif event.content:
+                        answer.validator.add_delta(event.content)
+                        answer.parts.append(event.content)
+
+                        if answer.first_token_ms is None:
+                            answer.first_token_ms = round(
+                                (monotonic() - answer.started_at) * 1000
+                            )
+                            self._log_first_token(prepared, answer.first_token_ms)
+
+                        yield ChatStreamEvent(
+                            ChatStreamEventType.TOKEN, ChatStreamToken(event.content)
+                        )
+
+                        if (
+                            not prepared.uses_graph
+                            and title_task
+                            and title_task[0].done()
+                        ):
+                            yield from self._title_events(prepared, title_task)
+                            title_task = None
+
+            if lifecycle.snapshot.state == ChatStreamState.CANCELLED:
+                return
+
+            yield from self._finish_stream(prepared, lifecycle, answer, title_task)
+
+        except CancelledError:
+            if lifecycle.snapshot.state != ChatStreamState.CANCELLED:
+                raise
+
+            return
+
+        except Exception as exc:
+            if isinstance(exc, AIServiceException) and exc.code == "OUTPUT_LIMIT":
+                lifecycle.request_cancel(ChatStreamCancelReason.OUTPUT_LIMIT)
+
+            snapshot = lifecycle.snapshot
+
+            if (
+                snapshot.state == ChatStreamState.CANCELLED
+                and snapshot.cancel_reason != ChatStreamCancelReason.OUTPUT_LIMIT
+            ):
+                logger.info(
+                    "Chat stream cancelled",
+                    extra={
+                        "conversation_id": str(prepared.conversation_id),
+                        "knowledge_base_id": str(prepared.knowledge_base_id),
+                        "cancel_reason": snapshot.cancel_reason.value
+                        if snapshot.cancel_reason
+                        else None,
+                        "delta_count": len(answer.parts),
+                        "streamed_characters": answer.validator.characters,
+                    },
+                )
+                return
+
+            lifecycle.mark_failed()
+            logger.warning(
+                "Chat stream abandoned",
+                extra={
+                    "conversation_id": str(prepared.conversation_id),
+                    "knowledge_base_id": str(prepared.knowledge_base_id),
+                    "delta_count": len(answer.parts),
+                    "streamed_characters": answer.validator.characters,
+                },
+            )
+            raise
+
+        finally:
+            if title_task is not None:
+                title_task[0].cancel()
+
+    def _finish_stream(
+        self,
+        prepared: PreparedChatTurn,
+        lifecycle: ChatStreamLifecycle,
+        answer: _StreamAnswer,
+        title_task: tuple[Future[str], float] | None,
+    ) -> Iterator[ChatStreamEvent]:
+        """Both generation paths validate and save the answer here."""
+
+        completion = answer.validator.finish()
+        context = answer.context
+
+        # A graph may still fail after emitting its completion marker.
+        if prepared.uses_graph:
+            if context is None:
+                raise AIServiceException("Missing synthesis context")
+
+            if not lifecycle.accept_provider_completion():
+                return
+
+        budget = lifecycle.snapshot.budget
+
+        if budget:
+            budget.remaining()
+
+        lifecycle.begin_validation()
+        assistant_content = answer.content
+        cited_citations, format_deviations = self._validate_citations(
+            prepared, assistant_content, context
+        )
+
+        if budget:
+            budget.remaining()
+
+        lifecycle.begin_finalization()
+        persistence_started_at = monotonic()
+        assistant_message = self._finalize_assistant_turn(
+            user_id=prepared.user_id,
+            conversation_id=prepared.conversation_id,
+            assistant_content=assistant_content,
+            message_id=prepared.assistant_message_id,
+            context=context,
+            cited_citations=cited_citations,
+            budget=budget,
+        )
+        lifecycle.mark_assistant_durable()
+
+        if title_task:
+            try:
+                yield from self._title_events(prepared, title_task, budget)
+            except FinalizationTimeout:
+                logger.warning(
+                    "Skipping conversation title after finalization budget expired",
+                    extra={"conversation_id": str(prepared.conversation_id)},
+                )
+
+        self._log_completion(
+            prepared,
+            answer,
+            completion,
+            assistant_message,
+            persistence_started_at,
+            format_deviations,
+        )
+
+        lifecycle.mark_done()
+
+        yield ChatStreamEvent(
+            type=ChatStreamEventType.COMPLETE,
+            payload=ChatStreamComplete(
+                assistant_message=assistant_message,
+                context=context,
+                model=completion.model,
+                finish_reason=completion.finish_reason,
+                usage=completion.usage,
+            ),
+        )
+
+    @staticmethod
+    def _log_completion(
+        prepared: PreparedChatTurn,
+        answer: _StreamAnswer,
+        completion: LLMStreamCompletion,
+        assistant_message: Message,
+        persistence_started_at: float,
+        format_deviations: int,
+    ) -> None:
+        """Log final timing, retrieval, citation, and usage metrics for a stream."""
+
+        context = answer.context
+        retrieved_count = 0 if context is None else len(context.chunks)
+        cited_count = sum(1 for s in assistant_message.sources if s.is_cited)
+
+        logger.info(
+            "Chat stream completed",
+            extra={
+                "phase": "success",
+                "conversation_id": str(prepared.conversation_id),
+                "knowledge_base_id": str(prepared.knowledge_base_id),
+                "routing_mode": prepared.routing.mode.value,
+                "routing_reason": prepared.routing.reason.value,
+                "routing_rule": prepared.routing.rule,
+                "model": completion.model,
+                "finish_reason": completion.finish_reason,
+                "delta_count": len(answer.parts),
+                "streamed_characters": answer.validator.characters,
+                "retrieved_count": retrieved_count,
+                "cited_count": cited_count,
+                "citation_format_deviations": format_deviations,
+                "time_to_first_token_ms": answer.first_token_ms,
+                "generation_latency_ms": round(
+                    (persistence_started_at - answer.started_at) * 1000
+                ),
+                "persistence_latency_ms": round(
+                    (monotonic() - persistence_started_at) * 1000
+                ),
+                "prompt_tokens": completion.usage.prompt_tokens
+                if completion.usage
+                else None,
+                "completion_tokens": completion.usage.completion_tokens
+                if completion.usage
+                else None,
+                "total_tokens": completion.usage.total_tokens
+                if completion.usage
+                else None,
+            },
         )

@@ -48,6 +48,7 @@ def cleanup_sessions() -> None:
                 logger.info(
                     "Session cleanup reached time budget ceiling",
                     extra={
+                        "phase": "success",
                         "batches_executed": batches_executed,
                         "total_deleted": total_deleted,
                         "elapsed_seconds": round(monotonic() - started_at, 2),
@@ -72,6 +73,7 @@ def cleanup_sessions() -> None:
         logger.info(
             "Session cleanup completed",
             extra={
+                "phase": "success",
                 "total_deleted": total_deleted,
                 "batches_executed": batches_executed,
                 "batch_size": _SESSION_CLEANUP_BATCH_SIZE,

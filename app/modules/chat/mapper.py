@@ -56,6 +56,10 @@ def to_sse_event(event: ChatStreamEvent) -> dict[str, str]:
 
     if event.type == ChatStreamEventType.METADATA:
         assert isinstance(event.payload, ChatStreamMetadata)
+
+        if event.payload.source_count is None:
+            raise ValueError("v1 metadata requires a source count")
+
         metadata_payload = ChatStreamMetadataResponse(
             conversation_id=event.payload.conversation_id,
             source_count=event.payload.source_count,
@@ -108,6 +112,21 @@ def to_sse_event(event: ChatStreamEvent) -> dict[str, str]:
             "event": event.type.value,
             "data": json.dumps(complete_payload.model_dump(mode="json")),
         }
+
+    if event.type in (
+        ChatStreamEventType.STEP_STARTED,
+        ChatStreamEventType.STEP_FINISHED,
+        ChatStreamEventType.REASONING_START,
+        ChatStreamEventType.REASONING_MESSAGE_START,
+        ChatStreamEventType.REASONING_MESSAGE_CONTENT,
+        ChatStreamEventType.REASONING_MESSAGE_END,
+        ChatStreamEventType.REASONING_END,
+        ChatStreamEventType.TOOL_CALL_START,
+        ChatStreamEventType.TOOL_CALL_ARGS,
+        ChatStreamEventType.TOOL_CALL_END,
+        ChatStreamEventType.TOOL_CALL_RESULT,
+    ):
+        raise ValueError("Balanced progress events cannot be sent over v1")
 
     assert_never(event.type)
 

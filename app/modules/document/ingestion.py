@@ -35,6 +35,9 @@ from app.repositories.document import DocumentRepository
 from app.repositories.document_chunk import DocumentChunkRepository
 
 logger = logging.getLogger(__name__)
+storage_logger = logging.getLogger("app.core.storage")
+parser_logger = logging.getLogger("app.core.document.parsers")
+chunk_logger = logging.getLogger("app.core.ai.chunker")
 
 # Keep stored error text bounded so a pathological traceback cannot bloat rows.
 _MAX_ERROR_LENGTH: Final[int] = 4000
@@ -352,6 +355,7 @@ class DocumentIngestionService:
             logger.info(
                 "Document ingestion started",
                 extra={
+                    "phase": "start",
                     "document_id": str(document.id),
                     "status": document.status.value,
                     "retry_count": document.retry_count,
@@ -360,12 +364,15 @@ class DocumentIngestionService:
             )
 
             content = self._storage.read(document.storage_path)
+            storage_logger.info(
+                "Document downloaded", extra={"phase": "success", "size": len(content)}
+            )
 
             extension = Path(document.filename).suffix.lower()
 
             parser = self._parser_registry.get_parser(extension=extension)
 
-            logger.info(
+            logger.debug(
                 "Document parser selected",
                 extra={
                     "document_id": str(document.id),
@@ -375,6 +382,13 @@ class DocumentIngestionService:
             )
 
             parsed_document = parser.parse(content=content)
+            parser_logger.info(
+                "Document parsed",
+                extra={
+                    "phase": "success",
+                    "page_count": parsed_document.metadata.page_count,
+                },
+            )
             normalized_document = self._normalizer.normalize(parsed_document)
 
             self._ensure_document_has_content(document=normalized_document)
@@ -386,9 +400,10 @@ class DocumentIngestionService:
                     "The document chunker did not produce any chunks from the document."
                 )
 
-            logger.info(
+            chunk_logger.info(
                 "Document chunks generated",
                 extra={
+                    "phase": "success",
                     "document_id": str(document.id),
                     "chunk_count": len(chunks),
                 },
@@ -488,8 +503,9 @@ class DocumentIngestionService:
         duration_ms = int((time.perf_counter() - started_at) * 1000)
 
         logger.info(
-            "Document ingestion completed",
+            "Vectors saved and document ready",
             extra={
+                "phase": "success",
                 "document_id": str(document.id),
                 "chunk_count": len(chunks),
                 "duration_ms": duration_ms,

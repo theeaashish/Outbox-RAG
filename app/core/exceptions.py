@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import logging
 from http import HTTPStatus
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-logger = logging.getLogger(__name__)
+from app.core.logging.context import current_trace
 
 
 class AppException(Exception):
@@ -131,6 +130,17 @@ class DatabaseException(AppException):
         )
 
 
+class FinalizationTimeout(DatabaseException):
+    """The answer could not be confirmed within its persistence budget."""
+
+    code = "FINALIZATION_TIMEOUT"
+
+    def __init__(self) -> None:
+        """Initialize the timeout exception with a safe client-facing message."""
+
+        super().__init__("Assistant response timed out while saving")
+
+
 class StorageException(AppException):
     """Raised when a storage operation fails"""
 
@@ -165,6 +175,18 @@ class TransientAIServiceException(AIServiceException):
     """Raised when an AI provider failure may succeed on retry."""
 
 
+class AIProviderTimeoutException(TransientAIServiceException):
+    """Raised when a provider operation exhausts its local time budget."""
+
+
+class AIRateLimitException(TransientAIServiceException):
+    """Raised when a provider applies a rate limit."""
+
+
+class StructuredOutputException(AIServiceException):
+    """Raised when the model's structured answer is invalid or incomplete."""
+
+
 class TransientDatabaseException(DatabaseException):
     """Raised when a database failure may succeed on retry."""
 
@@ -177,18 +199,8 @@ async def app_exception_handler(request: Request, exc: Exception) -> JSONRespons
     """Handle AppException and return JSON response"""
     assert isinstance(exc, AppException)
 
-    if exc.status_code >= 500:
-        logger.error(
-            "Application error: %s",
-            exc.message,
-            extra={"path": request.url.path, "status_code": exc.status_code},
-        )
-    else:
-        logger.warning(
-            "Application error: %s",
-            exc.message,
-            extra={"path": request.url.path, "status_code": exc.status_code},
-        )
+    if trace := current_trace.get():
+        trace.failure = exc
 
     return JSONResponse(
         status_code=exc.status_code,
@@ -204,10 +216,6 @@ async def app_exception_handler(request: Request, exc: Exception) -> JSONRespons
 async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Handle unexpected exceptions with a safe JSON envelope."""
 
-    logger.exception(
-        "Unhandled exception",
-        extra={"path": request.url.path},
-    )
     return JSONResponse(
         status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         content={

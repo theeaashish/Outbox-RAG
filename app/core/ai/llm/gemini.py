@@ -2,148 +2,54 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Iterator
-from typing import Any, ClassVar, cast
+from collections.abc import Generator
+from itertools import chain
+from json import JSONDecodeError
+from threading import Lock
+from time import perf_counter
+from typing import Any, ClassVar
 
+import httpx
+from google import genai
+from google.genai import types
+from google.genai.errors import APIError, UnknownApiResponseError
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 
+from app.core.ai._deadline_transport import (
+    ProviderRequestDeadline,
+    ProviderRequestLifecycle,
+)
+from app.core.ai._gemini_transport import (
+    create_bounded_gemini_client,
+    gemini_request_http_options,
+)
 from app.core.ai.classification import classify_ai_exception
+from app.core.ai.llm._bounded_stream import (
+    AnswerChunk,
+    ProviderLLMStream,
+    capture_stream_response,
+    register_stream_response,
+    stream_langchain_chunks,
+)
+from app.core.ai.llm._responses import (
+    extract_answer_text,
+    validate_request_budget,
+    validate_structured_answer,
+)
 from app.core.ai.llm.base import LLMProvider
 from app.core.ai.llm.models import (
     ChatMessage,
     LLMResponse,
     LLMStream,
-    LLMStreamCompletion,
-    LLMStreamDelta,
-    LLMStreamEvent,
     LLMUsage,
 )
 from app.core.config import settings
-from app.core.exceptions import AIServiceException
+from app.core.exceptions import AIServiceException, TransientAIServiceException
 from app.db.models.enums import MessageRole
 
 logger = logging.getLogger(__name__)
-
-
-class _GeminiLLMStream:
-    """Closable adapter from LangChain/Gemini chunks to provider-neutral events."""
-
-    def __init__(
-        self,
-        *,
-        source: Iterator[Any],
-        model_name: str,
-        message_count: int,
-    ) -> None:
-        self._source = source
-        self._model_name = model_name
-        self._message_count = message_count
-        self._closed = False
-        self._iterator = self._events()
-
-    def __iter__(self) -> Iterator[LLMStreamEvent]:
-        return self
-
-    def __next__(self) -> LLMStreamEvent:
-        return next(self._iterator)
-
-    def close(self) -> None:
-        """Release the underlying vendor iterator exactly once."""
-
-        if self._closed:
-            return
-        self._closed = True
-        close = getattr(self._source, "close", None)
-        if callable(close):
-            close()
-
-    def _events(self) -> Iterator[LLMStreamEvent]:
-        combined_chunk: Any | None = None
-        captured_finish_reason: str | None = None
-        captured_usage: dict[str, Any] | None = None
-
-        try:
-            for chunk in self._source:
-                if self._closed:
-                    return
-
-                if combined_chunk is None:
-                    combined_chunk = chunk
-                else:
-                    with contextlib.suppress(TypeError, ValueError, AttributeError):
-                        combined_chunk = combined_chunk + chunk
-
-                chunk_metadata = getattr(chunk, "response_metadata", None)
-                if isinstance(chunk_metadata, dict):
-                    raw_reason = chunk_metadata.get("finish_reason")
-                    if raw_reason is not None:
-                        captured_finish_reason = str(raw_reason)
-
-                chunk_usage = getattr(chunk, "usage_metadata", None)
-                if isinstance(chunk_usage, dict):
-                    if captured_usage is None:
-                        captured_usage = dict(chunk_usage)
-                    else:
-                        captured_input = max(
-                            int(chunk_usage.get("input_tokens") or 0),
-                            int(captured_usage.get("input_tokens") or 0),
-                        )
-                        captured_output = max(
-                            int(chunk_usage.get("output_tokens") or 0),
-                            int(captured_usage.get("output_tokens") or 0),
-                        )
-                        captured_usage = {
-                            "input_tokens": captured_input,
-                            "output_tokens": captured_output,
-                            "total_tokens": captured_input + captured_output,
-                        }
-
-                content = GeminiLLMProvider._extract_text(cast(Any, chunk.content))
-                if content:
-                    yield LLMStreamDelta(content=content)
-
-            final_finish_reason: str = "stop"
-            combined_metadata = getattr(combined_chunk, "response_metadata", None)
-            if (
-                isinstance(combined_metadata, dict)
-                and combined_metadata.get("finish_reason") is not None
-            ):
-                final_finish_reason = str(combined_metadata["finish_reason"])
-            elif captured_finish_reason is not None:
-                final_finish_reason = captured_finish_reason
-
-            final_usage = (
-                captured_usage
-                if isinstance(captured_usage, dict)
-                else getattr(combined_chunk, "usage_metadata", None)
-            )
-
-            yield LLMStreamCompletion(
-                model=self._model_name,
-                finish_reason=GeminiLLMProvider._normalize_finish_reason(
-                    final_finish_reason
-                ),
-                usage=GeminiLLMProvider._to_usage(final_usage),
-            )
-        except AIServiceException:
-            raise
-        except Exception as exc:
-            logger.exception(
-                "LLM stream failed",
-                extra={
-                    "model": self._model_name,
-                    "message_count": self._message_count,
-                },
-            )
-            raise classify_ai_exception(
-                exc,
-                transient_message="LLM stream temporarily unavailable",
-                permanent_message="LLM stream failed",
-            ) from exc
-        finally:
-            self.close()
 
 
 class GeminiLLMProvider(LLMProvider):
@@ -156,17 +62,18 @@ class GeminiLLMProvider(LLMProvider):
     }
 
     _FINISH_REASON_MAP: ClassVar[dict[str, str]] = {
-        "stop": "stop",
         "STOP": "stop",
-        "length": "length",
+        "LENGTH": "length",
         "MAX_TOKENS": "length",
-        "max_tokens": "length",
-        "safety": "safety",
         "SAFETY": "safety",
         "RECITATION": "safety",
-        "recitation": "safety",
+        "BLOCKLIST": "safety",
+        "PROHIBITED_CONTENT": "safety",
+        "SPII": "safety",
+        "LANGUAGE": "error",
+        "MALFORMED_FUNCTION_CALL": "error",
+        "UNEXPECTED_TOOL_CALL": "error",
         "OTHER": "error",
-        "other": "error",
         "FINISH_REASON_UNSPECIFIED": "unknown",
     }
 
@@ -179,24 +86,146 @@ class GeminiLLMProvider(LLMProvider):
         timeout: float | None = None,
     ) -> None:
         self._model_name = model_name or settings.gemini_chat_model
+        self._api_key = SecretStr(settings.google_api_key)
+        self._temperature = (
+            settings.gemini_chat_temperature if temperature is None else temperature
+        )
+        self._max_output_tokens = (
+            settings.gemini_chat_max_output_tokens
+            if max_output_tokens is None
+            else max_output_tokens
+        )
+        self._bounded_client_lock = Lock()
+        self._bounded_sdk: genai.Client | None = None
 
         self._client = ChatGoogleGenerativeAI(
             model=self._model_name,
-            api_key=SecretStr(settings.google_api_key),
-            temperature=(
-                settings.gemini_chat_temperature if temperature is None else temperature
-            ),
-            max_output_tokens=(
-                settings.gemini_chat_max_output_tokens
-                if max_output_tokens is None
-                else max_output_tokens
-            ),
+            api_key=self._api_key,
+            temperature=self._temperature,
+            max_output_tokens=self._max_output_tokens,
             timeout=timeout,
+            client_args={"event_hooks": {"response": [register_stream_response]}},
         )
+
+    @property
+    def _bounded_client(self) -> genai.Client:
+        with self._bounded_client_lock:
+            if self._bounded_sdk is None:
+                self._bounded_sdk = create_bounded_gemini_client(
+                    self._api_key.get_secret_value(),
+                    response_hook=register_stream_response,
+                )
+            return self._bounded_sdk
+
+    def _bounded_request(
+        self,
+        messages: list[ChatMessage],
+        timeout_seconds: float,
+        max_output_tokens: int,
+    ) -> tuple[list[types.Content], types.GenerateContentConfig]:
+        validate_request_budget(timeout_seconds, max_output_tokens)
+        http_options = gemini_request_http_options(timeout_seconds)
+
+        instructions: list[types.Part] = []
+        contents: list[types.Content] = []
+        for message in messages:
+            part = types.Part(text=message.content)
+            if message.role == MessageRole.SYSTEM:
+                instructions.append(part)
+            else:
+                role = "model" if message.role == MessageRole.ASSISTANT else "user"
+                contents.append(types.Content(role=role, parts=[part]))
+
+        model_id = self._model_name.removeprefix("models/")
+        return contents, types.GenerateContentConfig(
+            system_instruction=types.Content(parts=instructions)
+            if instructions
+            else None,
+            # These models use fixed sampling settings.
+            temperature=None
+            if model_id in {"gemini-3.5-flash-lite", "gemini-3.6-flash"}
+            else self._temperature,
+            max_output_tokens=max_output_tokens,
+            thinking_config=types.ThinkingConfig(include_thoughts=False)
+            if model_id.startswith(("gemini-2.5", "gemini-3"))
+            else None,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                disable=True
+            ),
+            http_options=http_options,
+        )
+
+    def generate_structured[T: BaseModel](
+        self,
+        messages: list[ChatMessage],
+        schema: type[T],
+        *,
+        timeout_seconds: float,
+        max_output_tokens: int,
+        lifecycle: ProviderRequestLifecycle | None = None,
+    ) -> T:
+        """Generate and validate a structured JSON response within a deadline."""
+
+        logger.info(
+            "Generating structured response",
+            extra={"phase": "start", "model": self._model_name},
+        )
+        started = perf_counter()
+
+        contents, config = self._bounded_request(
+            messages, timeout_seconds, max_output_tokens
+        )
+
+        config.response_mime_type = "application/json"
+        config.response_json_schema = schema.model_json_schema()
+
+        try:
+            with ProviderRequestDeadline(timeout_seconds).activate(lifecycle):
+                response = self._bounded_client.models.generate_content(
+                    model=self._model_name, contents=contents, config=config
+                )
+
+        except (
+            APIError,
+            httpx.RequestError,
+            JSONDecodeError,
+            UnknownApiResponseError,
+        ) as exc:
+            classified = classify_ai_exception(exc)
+
+            logger.warning(
+                "Structured LLM request failed",
+                extra={
+                    "model": self._model_name,
+                    "error_type": type(exc).__name__,
+                    "is_transient": isinstance(classified, TransientAIServiceException),
+                    "duration_ms": round((perf_counter() - started) * 1000, 2),
+                },
+            )
+            raise classified from exc
+
+        answer, finish_reason, _ = self._answer_chunk(response)
+        result = validate_structured_answer(schema, answer, finish_reason)
+
+        logger.info(
+            "Structured response generated",
+            extra={
+                "phase": "success",
+                "model": self._model_name,
+                "finish_reason": finish_reason,
+                "duration_ms": round((perf_counter() - started) * 1000, 2),
+            },
+        )
+
+        return result
 
     def generate(self, messages: list[ChatMessage]) -> LLMResponse:
         """Generate an assistant response."""
 
+        logger.info(
+            "Generating response", extra={"phase": "start", "model": self._model_name}
+        )
+        started = perf_counter()
         try:
             langchain_messages = self._to_langchain_messages(messages)
 
@@ -247,13 +276,32 @@ class GeminiLLMProvider(LLMProvider):
 
         logger.info(
             "LLM response generated",
-            extra=self._response_log_extra(llm_response, len(messages)),
+            extra={
+                **self._response_log_extra(llm_response, len(messages)),
+                "phase": "success",
+                "duration_ms": round((perf_counter() - started) * 1000, 2),
+            },
         )
 
         return llm_response
 
-    def stream(self, messages: list[ChatMessage]) -> LLMStream:
+    def stream(
+        self, messages: list[ChatMessage], *, timeout_seconds: float | None = None
+    ) -> LLMStream:
         """Stream Gemini output as normalized provider-neutral events."""
+
+        logger.info(
+            "Streaming response", extra={"phase": "start", "model": self._model_name}
+        )
+        if timeout_seconds is not None:
+            contents, config = self._bounded_request(
+                messages, timeout_seconds, self._max_output_tokens
+            )
+            return ProviderLLMStream(
+                self._bounded_chunks(contents, config),
+                model=self._model_name,
+                deadline=ProviderRequestDeadline(timeout_seconds),
+            )
 
         try:
             langchain_messages = self._to_langchain_messages(messages)
@@ -271,11 +319,83 @@ class GeminiLLMProvider(LLMProvider):
                 permanent_message="Failed to start LLM stream",
             ) from exc
 
-        return _GeminiLLMStream(
-            source=cast(Iterator[Any], source),
-            model_name=self._model_name,
+        return stream_langchain_chunks(
+            source,
+            model=self._model_name,
             message_count=len(messages),
+            normalize_finish_reason=self._normalize_finish_reason,
         )
+
+    def _bounded_chunks(
+        self, contents: list[types.Content], config: types.GenerateContentConfig
+    ) -> Generator[AnswerChunk, None, None]:
+        try:
+            with contextlib.ExitStack() as cleanup:
+                chunks = self._bounded_client.models.generate_content_stream(
+                    model=self._model_name, contents=contents, config=config
+                )
+                close = getattr(chunks, "close", None)
+                if callable(close):
+                    cleanup.callback(close)
+
+                # The locked SDK's iterator does not close its HTTP response on
+                # early exit. Capture that response while the first read opens it.
+                with capture_stream_response(cleanup):
+                    first = next(chunks, None)
+
+                if first is not None:
+                    for response in chain((first,), chunks):
+                        yield self._answer_chunk(response)
+        except (
+            APIError,
+            httpx.RequestError,
+            JSONDecodeError,
+            UnknownApiResponseError,
+        ) as exc:
+            classified = classify_ai_exception(exc)
+
+            logger.error(
+                "Bounded LLM stream failed",
+                extra={
+                    "model": self._model_name,
+                    "error_type": type(exc).__name__,
+                    "is_transient": isinstance(classified, TransientAIServiceException),
+                },
+            )
+            raise classified from exc
+
+    def _answer_chunk(self, response: types.GenerateContentResponse) -> AnswerChunk:
+        candidate = response.candidates[0] if response.candidates else None
+        feedback = response.prompt_feedback
+        reason = None
+        answer = ""
+        if feedback and feedback.block_reason not in {
+            None,
+            types.BlockedReason.BLOCKED_REASON_UNSPECIFIED,
+        }:
+            reason = "safety"
+        elif candidate:
+            if candidate.finish_reason:
+                reason = self._normalize_finish_reason(candidate.finish_reason.value)
+            parts = candidate.content.parts if candidate.content else None
+            answer = "".join(
+                part.text
+                for part in parts or ()
+                if isinstance(part.text, str)
+                and (part.thought is None or part.thought is False)
+            )
+        metadata = response.usage_metadata
+        usage = None
+        if metadata is not None:
+            output = metadata.candidates_token_count
+            if metadata.thoughts_token_count is not None:
+                output = (output or 0) + metadata.thoughts_token_count
+            usage = LLMUsage(
+                prompt_tokens=metadata.prompt_token_count,
+                completion_tokens=output,
+                total_tokens=metadata.total_token_count,
+            )
+        return answer, reason, usage
 
     def _to_langchain_messages(self, messages: list[ChatMessage]) -> list[BaseMessage]:
         """Convert domain messages into LangChain messages."""
@@ -349,24 +469,6 @@ class GeminiLLMProvider(LLMProvider):
     def _normalize_finish_reason(cls, finish_reason: str) -> str:
         """Map vendor finish reasons onto the controlled stream vocabulary."""
 
-        return cls._FINISH_REASON_MAP.get(finish_reason, "unknown")
+        return cls._FINISH_REASON_MAP.get(finish_reason.upper(), "unknown")
 
-    @staticmethod
-    def _extract_text(content: str | list[str | dict[str, Any]]) -> str:
-        """Normalize LangChain content blocks into plain text."""
-
-        if isinstance(content, str):
-            return content
-
-        text_parts: list[str] = []
-
-        for block in content:
-            if isinstance(block, str):
-                text_parts.append(block)
-            elif isinstance(block, dict):
-                text = block.get("text")
-
-                if text is not None:
-                    text_parts.append(str(text))
-
-        return "".join(text_parts)
+    _extract_text = staticmethod(extract_answer_text)

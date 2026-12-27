@@ -20,6 +20,7 @@ from app.core.exceptions import (
     StorageException,
     ValidationException,
 )
+from app.core.logging.context import trace_headers, upload_flow
 from app.core.storage.base import StorageService
 from app.core.storage.presigned import PresignedUrl, PresignedUrlService
 from app.db.classification import is_unique_constraint_violation
@@ -141,6 +142,7 @@ class DocumentService:
             aggregate_type="document",
             aggregate_id=document.id,
             payload={
+                **trace_headers(),
                 "document_id": str(document.id),
             },
         )
@@ -312,6 +314,7 @@ class DocumentService:
         self._end_read_transaction()
 
         document_id = uuid4()
+        upload_flow(document_id)
         staging_key = (
             f"staging/knowledge-bases/{kb_id}/documents/{document_id}/original"
         )
@@ -345,6 +348,7 @@ class DocumentService:
         logger.info(
             "Document upload initiated",
             extra={
+                "phase": "success",
                 "user_id": str(user_id),
                 "kb_id": str(kb_id),
                 "document_id": str(document.id),
@@ -420,6 +424,7 @@ class DocumentService:
         logger.info(
             "Document upload authorization refreshed",
             extra={
+                "phase": "success",
                 "user_id": str(user_id),
                 "kb_id": str(kb_id),
                 "document_id": str(doc_id),
@@ -513,21 +518,37 @@ class DocumentService:
         try:
             metadata = self._storage.head(staging_key)
         except ResourceNotFoundException as exc:
+            logger.warning(
+                "Staged upload missing from storage",
+                extra={"operation": "verify_upload"},
+            )
             raise ValidationException("Uploaded file not found in storage") from exc
 
         max_bytes = settings.max_upload_size_mb * 1024 * 1024
 
         if metadata.size < 1:
+            logger.warning(
+                "Rejected empty staged upload",
+                extra={"operation": "verify_upload", "size": metadata.size},
+            )
             self._cleanup_staging(staging_key=staging_key)
             raise ValidationException("Uploaded file is empty")
 
         if metadata.size != declared_size:
+            logger.warning(
+                "Rejected staged upload; size did not match declared size",
+                extra={"operation": "verify_upload", "size": metadata.size},
+            )
             self._cleanup_staging(staging_key=staging_key)
             raise ValidationException(
                 "Uploaded file size does not match the declared size"
             )
 
         if metadata.size > max_bytes:
+            logger.warning(
+                "Rejected staged upload; file exceeds max size",
+                extra={"operation": "verify_upload", "size": metadata.size},
+            )
             self._cleanup_staging(staging_key=staging_key)
             raise ValidationException(
                 f"File exceeds maximum size of {settings.max_upload_size_mb}MB"
@@ -536,10 +557,19 @@ class DocumentService:
         try:
             self._storage.download_to_file(staging_key, destination)
         except ResourceNotFoundException as exc:
+            logger.warning(
+                "Staged upload disappeared before download",
+                extra={"operation": "verify_upload"},
+            )
             raise ValidationException("Uploaded file not found in storage") from exc
 
         downloaded_size = destination.tell()
+
         if downloaded_size != metadata.size:
+            logger.warning(
+                "Rejected staged upload; object size changed during download",
+                extra={"operation": "verify_upload", "size": downloaded_size},
+            )
             self._cleanup_staging(staging_key=staging_key)
             raise ValidationException(
                 "Stored object size changed while reading the upload"
@@ -659,9 +689,20 @@ class DocumentService:
                         knowledge_base_id=kb_id,
                     )
                     if finalized is not None:
+                        logger.info(
+                            "Upload already finalized concurrently; returning existing document",
+                            extra={
+                                "phase": "success",
+                                "document_id": str(finalized.id),
+                            },
+                        )
                         return finalized
                 raise
 
+            logger.info(
+                "Staged upload verified",
+                extra={"phase": "success", "size": content_size},
+            )
             file_hash = self._hasher.hash_file(content_file)
             final_storage_path = self._build_storage_path(
                 knowledge_base_id=kb_id,
@@ -677,6 +718,10 @@ class DocumentService:
                     exclude_document_id=document_id,
                 )
             except ConflictException:
+                logger.warning(
+                    "Rejected duplicate document upload; discarding staging object",
+                    extra={"document_id": str(document_id), "kb_id": str(kb_id)},
+                )
                 self._end_read_transaction()
                 self._cleanup_staging(staging_key=staging_key)
                 self._discard_uploading_document(document_id=document_id)
@@ -705,8 +750,9 @@ class DocumentService:
         self._cleanup_staging(staging_key=staging_key)
 
         logger.info(
-            "Document upload completed successfully",
+            "Upload complete and document queued",
             extra={
+                "phase": "success",
                 "user_id": str(user_id),
                 "kb_id": str(kb_id),
                 "document_id": str(finalized.id),
@@ -845,8 +891,9 @@ class DocumentService:
         """Accept and persist a document for asynchronous ingestion."""
 
         logger.info(
-            "Upload Started",
+            "Uploading document",
             extra={
+                "phase": "start",
                 "user_id": str(user_id),
                 "kb_id": str(knowledge_base_id),
                 "file_name": file.filename,
@@ -931,8 +978,9 @@ class DocumentService:
         self._db.refresh(document)
 
         logger.info(
-            "Document uploaded successfully",
+            "Document uploaded and queued",
             extra={
+                "phase": "success",
                 "kb_id": str(knowledge_base_id),
                 "document_id": str(document.id),
                 "size": file.size,

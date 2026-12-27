@@ -65,8 +65,8 @@ class DocumentProcessTask(Task):
                 document.processing_started_at = None
                 document.processing_token = None
                 db.commit()
-                logger.info(
-                    "Document marked as FAILED in Celery on_failure",
+                logger.warning(
+                    "Document marked as failed after task failure",
                     extra={
                         "document_id": str(document_id),
                         "task_id": task_id,
@@ -120,6 +120,7 @@ def process_document(self, document_id: str) -> None:
     logger.info(
         "Starting document processing task",
         extra={
+            "phase": "start",
             "document_id": document_id,
             "celery_retries": celery_retries,
         },
@@ -148,6 +149,7 @@ def process_document(self, document_id: str) -> None:
         logger.info(
             "Document processing task completed",
             extra={
+                "phase": "success",
                 "document_id": document_id,
                 "celery_retries": celery_retries,
                 "token": str(token) if token else None,

@@ -454,14 +454,15 @@ def test_chat_service_stream_does_not_persist_on_empty_completion():
     assert dependencies["db"].commit.call_count == 1
 
 
-def test_chat_service_stream_rejects_invalid_finish_reason():
+@pytest.mark.parametrize("finish_reason", ["safety", "unknown"])
+def test_chat_service_stream_rejects_invalid_finish_reason(finish_reason: str):
     dependencies = _build_chat_service()
     dependencies["llm_provider"].stream.return_value = _FakeLLMStream(
         [
-            LLMStreamDelta(content="Blocked"),
+            LLMStreamDelta(content="Partial answer"),
             LLMStreamCompletion(
                 model="test-model",
-                finish_reason="safety",
+                finish_reason=finish_reason,
                 usage=None,
             ),
         ]
@@ -475,6 +476,7 @@ def test_chat_service_stream_rejects_invalid_finish_reason():
     with pytest.raises(AIServiceException):
         list(dependencies["service"].stream_prepared_turn(prepared=prepared))
 
+    assert dependencies["message_repository"].create.call_count == 1
     assert dependencies["db"].commit.call_count == 1
 
 

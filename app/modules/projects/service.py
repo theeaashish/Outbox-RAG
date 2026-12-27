@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Sequence
 from uuid import UUID
 
@@ -12,12 +13,18 @@ from app.core.exceptions import (
     ResourceNotFoundException,
     ValidationException,
 )
-from app.db.models import KnowledgeBase, OutboxEvent, Project
+from app.core.logging.context import trace_headers
+from app.db.models import Document, KnowledgeBase, OutboxEvent, Project
 from app.db.models.enums import OutboxEventType
+from app.modules.projects.schemas import (
+    PROJECT_DESCRIPTION_MAX_LENGTH,
+    PROJECT_NAME_MAX_LENGTH,
+)
 from app.repositories.knowledge_base import KnowledgeBaseRepository
 from app.repositories.project import ProjectRepository
 
 logger = logging.getLogger(__name__)
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 class ProjectService:
@@ -36,9 +43,26 @@ class ProjectService:
 
     @staticmethod
     def _normalize_name(name: str) -> str:
-        normalized = name.strip()
+        normalized = _WHITESPACE_RE.sub(" ", name.strip())
         if not normalized:
             raise ValidationException("Project name cannot be blank")
+        if len(normalized) > PROJECT_NAME_MAX_LENGTH:
+            raise ValidationException(
+                f"Project name must be {PROJECT_NAME_MAX_LENGTH} characters or less"
+            )
+        return normalized
+
+    @staticmethod
+    def _normalize_description(description: str | None) -> str | None:
+        if description is None:
+            return None
+        normalized = description.strip()
+        if not normalized:
+            return None
+        if len(normalized) > PROJECT_DESCRIPTION_MAX_LENGTH:
+            raise ValidationException(
+                f"Project description must be {PROJECT_DESCRIPTION_MAX_LENGTH} characters or less"
+            )
         return normalized
 
     def _get_project(self, *, user_id: UUID, project_id: UUID) -> Project:
@@ -47,6 +71,10 @@ class ProjectService:
             project_id=project_id,
         )
         if project is None:
+            logger.warning(
+                "Project not found",
+                extra={"project_id": str(project_id), "user_id": str(user_id)},
+            )
             raise ResourceNotFoundException("Project not found")
         return project
 
@@ -58,12 +86,13 @@ class ProjectService:
         description: str | None,
     ) -> Project:
         normalized_name = self._normalize_name(name)
+        normalized_description = self._normalize_description(description)
         try:
             project = self._project_repository.create(
                 Project(
                     user_id=user_id,
                     name=normalized_name,
-                    description=description,
+                    description=normalized_description,
                 )
             )
             self._project_repository.flush()
@@ -77,11 +106,27 @@ class ProjectService:
             self._db.commit()
         except IntegrityError as exc:
             self._db.rollback()
+            logger.warning(
+                "Project creation rejected; name already exists",
+                extra={"user_id": str(user_id)},
+            )
             raise ConflictException("A project with this name already exists") from exc
         except Exception:
             self._db.rollback()
             raise
+
         self._project_repository.refresh(project)
+
+        logger.info(
+            "Project created",
+            extra={
+                "phase": "success",
+                "user_id": str(user_id),
+                "project_id": str(project.id),
+                "kb_id": str(project.knowledge_base.id),
+            },
+        )
+
         return project
 
     def list_projects(
@@ -121,16 +166,31 @@ class ProjectService:
                 raise ValidationException(
                     "Project description must be a string or null"
                 )
-            project.description = raw_description
+            project.description = self._normalize_description(raw_description)
         try:
             self._db.commit()
         except IntegrityError as exc:
             self._db.rollback()
+            logger.warning(
+                "Project update rejected; name already exists",
+                extra={"user_id": str(user_id), "project_id": str(project_id)},
+            )
             raise ConflictException("A project with this name already exists") from exc
         except Exception:
             self._db.rollback()
             raise
+
         self._project_repository.refresh(project)
+
+        logger.info(
+            "Project updated",
+            extra={
+                "phase": "success",
+                "user_id": str(user_id),
+                "project_id": str(project.id),
+            },
+        )
+
         return project
 
     def delete_project(self, *, user_id: UUID, project_id: UUID) -> None:
@@ -142,6 +202,7 @@ class ProjectService:
                     aggregate_type="project",
                     aggregate_id=project.id,
                     payload={
+                        **trace_headers(),
                         "knowledge_base_id": str(project.knowledge_base.id),
                     },
                 )
@@ -151,4 +212,13 @@ class ProjectService:
         except Exception:
             self._db.rollback()
             raise
-        logger.info("Project deleted", extra={"project_id": str(project_id)})
+        logger.info(
+            "Project deleted", extra={"phase": "success", "project_id": str(project_id)}
+        )
+
+    def document_summary(
+        self, *, user_id: UUID, project_ids: list[UUID]
+    ) -> tuple[dict[UUID, int], Sequence[Document]]:
+        return self._project_repository.document_summary(
+            user_id=user_id, project_ids=project_ids
+        )

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Generator, Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.db.database import engine
@@ -16,7 +17,7 @@ SessionLocal = sessionmaker(
 
 
 @contextmanager
-def managed_session() -> Iterator[Session]:
+def managed_session(*, bind: Connection | None = None) -> Generator[Session]:
     """
     Provide an application-owned database session with deterministic cleanup.
 
@@ -24,7 +25,7 @@ def managed_session() -> Iterator[Session]:
     work. Exceptions trigger a rollback before the session is closed.
     """
 
-    db = SessionLocal()
+    db = SessionLocal() if bind is None else SessionLocal(bind=bind)
 
     try:
         yield db

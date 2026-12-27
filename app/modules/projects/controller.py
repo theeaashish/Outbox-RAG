@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from uuid import UUID
 
+from app.modules.document.schemas import DocumentResponse
 from app.modules.projects import mapper
 from app.modules.projects.schemas import (
     ProjectCreateRequest,
+    ProjectDocumentSummary,
     ProjectListResponse,
     ProjectResponse,
     ProjectUpdateRequest,
@@ -66,3 +68,14 @@ class ProjectController:
 
     def delete_project(self, *, user_id: UUID, project_id: UUID) -> None:
         self._project_service.delete_project(user_id=user_id, project_id=project_id)
+
+    def document_summary(
+        self, *, user_id: UUID, project_ids: list[UUID]
+    ) -> ProjectDocumentSummary:
+        counts, recent = self._project_service.document_summary(
+            user_id=user_id, project_ids=project_ids
+        )
+        return ProjectDocumentSummary(
+            counts=counts,
+            recent=[DocumentResponse.model_validate(doc) for doc in recent],
+        )

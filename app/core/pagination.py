@@ -17,6 +17,7 @@ class InvalidCursorError(ValueError):
 
 class CursorResource(StrEnum):
     CONVERSATIONS = "conversations"
+    CONVERSATION_SEARCH = "conversation_search"
     MESSAGES = "messages"
 
 

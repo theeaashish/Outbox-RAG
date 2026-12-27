@@ -21,6 +21,7 @@ class RunAgentInput(BaseModel):
 
     thread_id: str | None = Field(default=None, alias="threadId")
     run_id: str | None = Field(default=None, alias="runId")
+    protocol_version: str | None = Field(default=None, alias="protocolVersion")
     parent_run_id: str | None = Field(default=None, alias="parentRunId")
     state: Any = None
     messages: list[AGUIMessageInput] = Field(default_factory=list)

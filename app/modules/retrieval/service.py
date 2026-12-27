@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.ai.retrieval.models import RetrievedChunk
+from app.core.config import settings
 from app.core.constants import MAX_RETRIEVAL_LIMIT
 from app.core.exceptions import ResourceNotFoundException, ValidationException
 from app.repositories.document_chunk import DocumentChunkRepository
@@ -86,8 +87,9 @@ class RetrievalService:
 
         start_time = perf_counter()
         logger.info(
-            "Retrieval started",
+            "Searching knowledge base",
             extra={
+                "phase": "start",
                 "user_id": str(user_id),
                 "kb_id": str(knowledge_base_id),
                 "query_length": len(normalized_query),
@@ -109,12 +111,17 @@ class RetrievalService:
         duration_ms = round((perf_counter() - start_time) * 1000, 2)
         top_score = round(results[0].similarity, 4) if results else None
 
-        logger.info(
-            "Retrieval completed",
+        slow = duration_ms >= settings.log_slow_retrieval_ms
+        logger.log(
+            logging.WARNING if slow else logging.INFO,
+            "Knowledge base search completed slowly"
+            if slow
+            else "Knowledge base search completed",
             extra={
                 "user_id": str(user_id),
                 "kb_id": str(knowledge_base_id),
                 "query_length": len(normalized_query),
+                "phase": "success",
                 "result_count": len(results),
                 "top_score": top_score,
                 "duration_ms": duration_ms,

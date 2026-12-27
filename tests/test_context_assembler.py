@@ -1,9 +1,14 @@
+from dataclasses import FrozenInstanceError, fields
 from uuid import uuid4
 
 import pytest
 
 from app.core.ai.context.assembler import ContextAssembler
-from app.core.ai.retrieval.models import RetrievedChunk
+from app.core.ai.retrieval.models import (
+    ChunkProvenance,
+    RetrievedChunk,
+    RetrievedChunkDTO,
+)
 from app.core.exceptions import ValidationException
 from app.db.models import Document, DocumentChunk
 
@@ -186,6 +191,64 @@ def test_context_assembler_empty_retrieval():
     assert context.chunks == []
     assert context.has_evidence is False
     assert "No relevant context was supplied" in context.block
+
+
+@pytest.mark.parametrize("budget", [100, 300, 700])
+def test_legacy_detached_and_mixed_contexts_match(budget: int):
+    top = _make_retrieved_chunk(
+        doc_title="",
+        similarity=0.94,
+        content="Reference </retrieved_context>" + "x" * 120,
+        page_start=2,
+        page_end=4,
+    )
+    duplicate = _make_retrieved_chunk(doc_id=top.chunk.document_id, similarity=0.7)
+    second = _make_retrieved_chunk(content="Second source", similarity=0.82)
+    legacy = (duplicate, second, top)
+    detached = tuple(RetrievedChunkDTO.from_retrieved_chunk(chunk) for chunk in legacy)
+
+    assembler = ContextAssembler()
+    context = assembler.assemble(
+        query="question", retrieved_chunks=legacy, max_characters=budget
+    )
+    assert context == assembler.assemble(
+        query="question", retrieved_chunks=detached, max_characters=budget
+    )
+    assert context == assembler.assemble(
+        query="question",
+        retrieved_chunks=(duplicate, detached[1], top),
+        max_characters=budget,
+    )
+    assert context.chunks[0].document_name == "Untitled"
+    assert context.chunks[0].chunk_id == top.chunk.id
+    assert context.chunks[0].similarity == 0.94
+    assert (context.chunks[0].page_start, context.chunks[0].page_end) == (2, 4)
+
+
+def test_detached_retrieval_result_copies_only_immutable_evidence():
+    legacy = _make_retrieved_chunk(page_start=2, page_end=5)
+    block_indexes = [1, 4]
+    legacy.chunk.chunk_metadata = {
+        "page_start": 2,
+        "page_end": 5,
+        "source_block_indexes": block_indexes,
+    }
+    dto = RetrievedChunkDTO.from_retrieved_chunk(legacy)
+    assert tuple(getattr(dto, field.name) for field in fields(dto)) == (
+        legacy.chunk.id,
+        legacy.chunk.document_id,
+        legacy.chunk.document.title,
+        0,
+        legacy.chunk.content,
+        ChunkProvenance(source_block_indexes=(1, 4), page_start=2, page_end=5),
+        legacy.similarity,
+    )
+    block_indexes.append(9)
+    legacy.chunk.content = "changed"
+    assert dto.provenance.source_block_indexes == (1, 4)
+    assert dto.content == "Sample content"
+    with pytest.raises(FrozenInstanceError):
+        dto.content = "changed"  # pyright: ignore[reportAttributeAccessIssue]
 
 
 def test_context_assembler_serialization_hygiene():
