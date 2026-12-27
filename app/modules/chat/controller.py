@@ -179,8 +179,12 @@ class _StreamReader:
         snapshot = self.stream.snapshot
 
         if snapshot.state == ChatStreamState.FAILED:
-            if self.pending is not None and self.pending.done():
-                return self.pending.result()
+            if self.pending is not None:
+                if not self.pending.done():
+                    await asyncio.wait({self.pending}, timeout=CLEANUP_SECONDS)
+
+                if self.pending.done():
+                    return self.pending.result()
 
             raise RuntimeError("Stream failed before completion")
 
@@ -223,7 +227,10 @@ class _StreamReader:
 
                 return None
 
-            if snapshot.budget is not None:
+            if snapshot.budget is not None and snapshot.state not in {
+                ChatStreamState.ASSISTANT_DURABLE,
+                ChatStreamState.DONE,
+            }:
                 snapshot.budget.remaining()
 
             if snapshot.watchdog is not None:

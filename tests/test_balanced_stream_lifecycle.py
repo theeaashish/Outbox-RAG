@@ -210,3 +210,218 @@ def test_stalled_workflow_stops_and_closes_registered_stream(monkeypatch):
         provider.close.assert_called_once()
 
     asyncio.run(run())
+
+
+def test_watchdog_expiry_race_with_mark_failed_preserves_error_code(monkeypatch):
+    """Verify timeout racing mark_failed awaits pending failure instead of masking it."""
+
+    from app.core.exceptions import AIServiceException
+
+    lifecycle = ChatStreamLifecycle(balanced=True)
+    mark_failed_done = Event()
+    release_raise = Event()
+
+    def events():
+        """Mark failed, then pause briefly before propagating AIServiceException."""
+
+        lifecycle.mark_failed()
+        mark_failed_done.set()
+        assert release_raise.wait(timeout=1)
+        raise AIServiceException("provider boom")
+        yield TOKEN  # pragma: no cover - makes this function a generator
+
+    async def run():
+        """Simulate watchdog expiry between mark_failed and task completion."""
+
+        original_wait = asyncio.wait
+        timed_out_once = False
+
+        async def fake_wait(fs, *args, timeout=None, **kwargs):
+            """Force the first generation wait to time out after mark_failed runs."""
+
+            nonlocal timed_out_once
+
+            if not timed_out_once:
+                timed_out_once = True
+                assert await asyncio.to_thread(mark_failed_done.wait, 1)
+                return set(), set(fs)
+
+            release_raise.set()
+            return await original_wait(fs, *args, timeout=timeout, **kwargs)
+
+        monkeypatch.setattr(asyncio, "wait", fake_wait)
+
+        request = AsyncMock()
+        request.is_disconnected.return_value = False
+
+        sink = MagicMock()
+        sink.on_start.return_value = []
+        sink.on_event.return_value = []
+        sink.on_error.side_effect = lambda code, message: [code]
+
+        stream = ChatEventStream(events=events(), lifecycle=lifecycle)
+        output = [
+            frame async for frame in controller._stream_loop(stream, request, sink)
+        ]
+
+        assert output == ["PROVIDER_ERROR"]
+        assert lifecycle.snapshot.state == ChatStreamState.FAILED
+
+    asyncio.run(run())
+
+
+def test_watchdog_expiry_with_stalled_failed_pending_falls_back_to_internal_error(
+    monkeypatch,
+):
+    """Verify a failed stream that never finishes pending read still times out safely."""
+
+    monkeypatch.setattr(controller, "CLEANUP_SECONDS", 0.03)
+
+    lifecycle = ChatStreamLifecycle(balanced=True)
+    mark_failed_done = Event()
+    release = Event()
+
+    def events():
+        """Mark failed and block until test cleanup releases the worker."""
+
+        lifecycle.mark_failed()
+        mark_failed_done.set()
+        release.wait(timeout=2)
+        yield TOKEN
+
+    async def run():
+        """Force timeout after mark_failed and confirm bounded INTERNAL_ERROR fallback."""
+
+        original_wait = asyncio.wait
+        timed_out_once = False
+
+        async def fake_wait(fs, *args, timeout=None, **kwargs):
+            """Force only the initial generation wait to expire."""
+
+            nonlocal timed_out_once
+
+            if not timed_out_once:
+                timed_out_once = True
+                assert await asyncio.to_thread(mark_failed_done.wait, 1)
+                return set(), set(fs)
+
+            return await original_wait(fs, *args, timeout=timeout, **kwargs)
+
+        monkeypatch.setattr(asyncio, "wait", fake_wait)
+
+        request = AsyncMock()
+        request.is_disconnected.return_value = False
+
+        sink = MagicMock()
+        sink.on_start.return_value = []
+        sink.on_event.return_value = []
+        sink.on_error.side_effect = lambda code, message: [code]
+
+        stream = ChatEventStream(events=events(), lifecycle=lifecycle)
+        try:
+            output = [
+                frame async for frame in controller._stream_loop(stream, request, sink)
+            ]
+        finally:
+            release.set()
+
+        assert output == ["INTERNAL_ERROR"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "state",
+    [ChatStreamState.ASSISTANT_DURABLE, ChatStreamState.DONE],
+)
+def test_post_durability_budget_expiry_still_delivers_event(monkeypatch, state):
+    """Verify expired budget does not drop events once assistant is durable or done."""
+
+    from uuid import uuid4
+
+    from app.db import bounded_finalization
+    from app.modules.chat.events import (
+        ChatStreamComplete,
+        ChatStreamConversationTitle,
+    )
+
+    now = 100.0
+    monkeypatch.setattr(controller, "monotonic", lambda: now)
+    monkeypatch.setattr(bounded_finalization, "monotonic", lambda: now)
+
+    lifecycle = ChatStreamLifecycle(balanced=True)
+    emitted_event = (
+        ChatStreamEvent(
+            ChatStreamEventType.CONVERSATION_TITLE,
+            ChatStreamConversationTitle(uuid4(), "Title"),
+        )
+        if state == ChatStreamState.ASSISTANT_DURABLE
+        else ChatStreamEvent(
+            ChatStreamEventType.COMPLETE,
+            ChatStreamComplete(MagicMock(), None, "model", "stop", None),
+        )
+    )
+
+    def events():
+        """Claim completion, advance to durable/done, and expire budget before return."""
+
+        nonlocal now
+        assert lifecycle.accept_provider_completion()
+        lifecycle.begin_validation()
+        lifecycle.begin_finalization()
+        lifecycle.mark_assistant_durable()
+
+        if state == ChatStreamState.DONE:
+            lifecycle.mark_done()
+
+        now = 100.0 + settings.balanced_finalization_timeout_seconds + 1.0
+        yield emitted_event
+
+    async def run():
+        """Confirm next_event returns the post-durability event without timing out."""
+
+        reader = controller._StreamReader(
+            ChatEventStream(events=events(), lifecycle=lifecycle)
+        )
+        assert await reader.next_event() == emitted_event
+
+    asyncio.run(run())
+
+
+def test_close_pool_synchronizes_and_resets_portal(monkeypatch):
+    """Verify _close_pool holds _portal_lock, clears _portal, and is idempotent."""
+
+    from app.db import async_pool
+
+    portal = MagicMock()
+    resources = MagicMock()
+
+    def dispose_under_lock(coro):
+        """Assert _portal_lock is held during engine disposal."""
+
+        assert async_pool._portal_lock.locked()
+
+    portal.call.side_effect = dispose_under_lock
+
+    monkeypatch.setattr(async_pool, "_portal", portal)
+    monkeypatch.setattr(async_pool, "_resources", resources)
+
+    async_pool._close_pool()
+    async_pool._close_pool()
+
+    assert async_pool._portal is None
+    portal.call.assert_called_once_with(async_pool.async_engine.dispose)
+    resources.close.assert_called_once_with()
+
+
+def test_database_pools_use_explicit_settings():
+    """Verify sync and async engines honor explicit pool size settings."""
+
+    from sqlalchemy.pool import QueuePool
+
+    from app.db import async_pool, database
+
+    for pool in (database.engine.pool, async_pool.async_engine.pool):
+        assert isinstance(pool, QueuePool)
+        assert pool.size() == settings.database_pool_size
+        assert pool._max_overflow == settings.database_max_overflow

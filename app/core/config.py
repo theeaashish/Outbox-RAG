@@ -59,6 +59,8 @@ class Settings(BaseSettings):
     database_url: str = Field(
         default="postgresql+psycopg://postgres:postgres@localhost:5432/basic_rag"
     )
+    database_pool_size: int = Field(default=5, ge=1)
+    database_max_overflow: int = Field(default=5, ge=0)
 
     # gemini
 
@@ -76,7 +78,7 @@ class Settings(BaseSettings):
 
     jina_api_key: SecretStr = Field(default=SecretStr(""))
 
-    jina_embedding_model: str = Field(default="jina-embeddings-v3")
+    jina_embedding_model: str = Field(default="jina-embeddings-v5-text-small")
 
     gemini_chat_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
 

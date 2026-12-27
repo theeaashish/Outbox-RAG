@@ -1056,10 +1056,13 @@ class ChatService:
         lifecycle.mark_assistant_durable()
 
         if title_task:
-            yield from self._title_events(prepared, title_task, budget)
-
-        if budget:
-            budget.remaining()
+            try:
+                yield from self._title_events(prepared, title_task, budget)
+            except FinalizationTimeout:
+                logger.warning(
+                    "Skipping conversation title after finalization budget expired",
+                    extra={"conversation_id": str(prepared.conversation_id)},
+                )
 
         self._log_completion(
             prepared,
@@ -1069,9 +1072,6 @@ class ChatService:
             persistence_started_at,
             format_deviations,
         )
-
-        if budget:
-            budget.remaining()
 
         lifecycle.mark_done()
 

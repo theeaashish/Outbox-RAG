@@ -446,3 +446,115 @@ def test_cancellation_during_embedding_retrieval_and_refiner(
 
     service._llm_provider.stream.assert_not_called()
     service._finalize_assistant_turn.assert_not_called()
+
+
+def test_post_durability_title_timeout_still_completes_stream(service, monkeypatch):
+    """Verify title FinalizationTimeout after commit logs warning and emits COMPLETE."""
+
+    from concurrent.futures import Future
+
+    from app.core.ai.llm.validation import AnswerStreamValidator
+    from app.db import bounded_finalization
+    from app.modules.chat import streaming
+    from app.modules.chat.service import _StreamAnswer
+    from app.modules.chat.streaming import ChatStreamLifecycle
+
+    now = 50.0
+    monkeypatch.setattr(streaming, "monotonic", lambda: now)
+    monkeypatch.setattr(bounded_finalization, "monotonic", lambda: now)
+    monkeypatch.setattr(service, "_title_generator", MagicMock(max_length=40))
+
+    lifecycle = ChatStreamLifecycle(balanced=True)
+    lifecycle.start_generation()
+
+    def persist_and_expire(**kwargs):
+        """Simulate commit completing right as the finalization budget expires."""
+
+        nonlocal now
+        assert lifecycle.snapshot.budget is not None
+        now = lifecycle.snapshot.budget.deadline + 1.0
+        return Message(sources=[])
+
+    service._finalize_assistant_turn.side_effect = persist_and_expire
+
+    turn = prepare(service)
+    validator = AnswerStreamValidator(256)
+    validator.add_delta("Durable answer")
+    validator.add_completion(COMPLETION)
+    answer = _StreamAnswer(
+        context=AssembledContext("q", "", []),
+        validator=validator,
+        started_at=now,
+        parts=["Durable answer"],
+    )
+
+    with patch("app.modules.chat.service.run_finalization") as save:
+        events = list(service._finish_stream(turn, lifecycle, answer, (Future(), 60.0)))
+        save.assert_not_called()
+
+    assert [e.type for e in events] == [EventType.COMPLETE]
+    assert lifecycle.snapshot.state == ChatStreamState.DONE
+    service._finalize_assistant_turn.assert_called_once()
+
+
+def test_post_durability_budget_expiry_before_mark_done_still_completes(
+    service, monkeypatch
+):
+    """Verify budget expiry during completion logging does not fail a durable turn."""
+
+    from app.core.ai.llm.validation import AnswerStreamValidator
+    from app.db import bounded_finalization
+    from app.modules.chat import streaming
+    from app.modules.chat.service import _StreamAnswer
+    from app.modules.chat.streaming import ChatStreamLifecycle
+
+    now = 50.0
+    monkeypatch.setattr(streaming, "monotonic", lambda: now)
+    monkeypatch.setattr(bounded_finalization, "monotonic", lambda: now)
+
+    lifecycle = ChatStreamLifecycle(balanced=True)
+    lifecycle.start_generation()
+
+    def expire_during_log(*args, **kwargs):
+        """Advance clock past budget while logging completion."""
+
+        nonlocal now
+        assert lifecycle.snapshot.budget is not None
+        now = lifecycle.snapshot.budget.deadline + 1.0
+
+    monkeypatch.setattr(service, "_log_completion", expire_during_log)
+
+    turn = prepare(service)
+    validator = AnswerStreamValidator(256)
+    validator.add_delta("Durable answer")
+    validator.add_completion(COMPLETION)
+    answer = _StreamAnswer(
+        context=AssembledContext("q", "", []),
+        validator=validator,
+        started_at=now,
+        parts=["Durable answer"],
+    )
+
+    events = list(service._finish_stream(turn, lifecycle, answer, None))
+
+    assert [e.type for e in events] == [EventType.COMPLETE]
+    assert lifecycle.snapshot.state == ChatStreamState.DONE
+    service._finalize_assistant_turn.assert_called_once()
+
+
+def test_jina_embedding_model_default_matches_env_example():
+    """Verify Settings default for JINA_EMBEDDING_MODEL matches .env.example."""
+
+    from pathlib import Path
+
+    from app.core.config import Settings
+
+    env_lines = Path(".env.example").read_text(encoding="utf-8").splitlines()
+    env_value = next(
+        line.split("=", 1)[1]
+        for line in env_lines
+        if line.startswith("JINA_EMBEDDING_MODEL=")
+    )
+
+    assert Settings.model_fields["jina_embedding_model"].default == env_value
+    assert env_value == "jina-embeddings-v5-text-small"
