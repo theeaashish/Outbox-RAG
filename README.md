@@ -1,21 +1,37 @@
-# Basic RAG Service
+<div align="center">
 
-[![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg)](https://www.python.org/downloads/)
+# Outbox-RAG
+
+**Production-grade, multi-tenant Retrieval-Augmented Generation (RAG) backend built with FastAPI, PostgreSQL (`pgvector`), Celery, Redis & Google Gemini.**
+
+Transactional outbox ingestion · Kleppmann fencing tokens · Dead-letter queue · Deterministic query routing · SSE / AG-UI streaming · Verified citations
+
+[![Live Demo](https://img.shields.io/badge/Live_Demo-outbox--rag--nine.vercel.app-0F172A?style=flat&logo=vercel&logoColor=white)](https://outbox-rag-nine.vercel.app/)
+[![Frontend](https://img.shields.io/badge/Frontend-Outbox--RAG--Frontend-2563EB?style=flat&logo=nextdotjs&logoColor=white)](https://github.com/theeaashish/Outbox-RAG-Frontend)
+[![GitHub Stars](https://img.shields.io/github/stars/theeaashish/Outbox-RAG?style=flat&logo=github)](https://github.com/theeaashish/Outbox-RAG/stargazers)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+[![Python 3.14+](https://img.shields.io/badge/python-3.14+-blue.svg?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.140+-009688.svg?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-pgvector_HNSW-336791.svg?logo=postgresql&logoColor=white)](https://github.com/pgvector/pgvector)
 [![Celery](https://img.shields.io/badge/Celery-Distributed_Tasks-37814A.svg?logo=celery&logoColor=white)](https://docs.celeryq.dev/)
 [![Code Style: Ruff](https://img.shields.io/badge/code%20style-ruff-000000.svg)](https://github.com/astral-sh/ruff)
 [![Type Checked: BasedPyright](https://img.shields.io/badge/type%20check-basedpyright-informational.svg)](https://github.com/detachhead/basedpyright)
 
-**Basic RAG Service** is a production-grade, multi-tenant Retrieval-Augmented Generation (RAG) backend built with **FastAPI**, **PostgreSQL (`pgvector`)**, **Celery**, **Redis**, **S3/Local Storage**, and **Google Gemini**.
+[Live Demo](https://outbox-rag-nine.vercel.app/) · [Frontend Repo](https://github.com/theeaashish/Outbox-RAG-Frontend) · [Architecture](#1-system-architecture) · [API Reference](#7-api-reference) · [Local Setup](#8-local-development-setup) · [Discussions](https://github.com/theeaashish/Outbox-RAG/discussions)
 
-Most RAG prototypes fail under real traffic because they block HTTP threads on slow embedding calls, lose background tasks when a broker hiccups (dual-write bugs), or leak connections when LLM streams stall. This service is engineered around **transactional durability, explicit concurrency control, and strict grounding invariants**:
+</div>
+
+---
+
+**Outbox-RAG** is a production-grade, multi-tenant Retrieval-Augmented Generation (RAG) backend built with **FastAPI**, **PostgreSQL (`pgvector`)**, **Celery**, **Redis**, **S3/Local Storage**, and **Google Gemini**.
+
+Most RAG prototypes fail under real traffic because they block HTTP threads on slow embedding calls, lose background tasks when a broker hiccups (dual-write bugs), or leak connections when LLM streams stall. Outbox-RAG is engineered around **transactional durability, explicit concurrency control, and strict grounding invariants**:
 
 - **Zero-Blocking Uploads (<25ms):** Document uploads never wait on AI calls. The API validates the file, stores it by content hash, and commits the `Document` and `OutboxEvent` rows in a single ACID transaction.
 - **Split-Brain & Poison-Pill Protection:** Ingestion workers claim documents using **Kleppmann Fencing Tokens (`processing_token`)** so a stalled worker can never overwrite newer chunks, while a **Dead-Letter Queue (DLQ)** isolates malformed payloads.
 - **Sub-Millisecond Query Routing & Prompt Defense:** A deterministic `QueryRouter` bypasses vector search on casual turns (`<1ms`), `RAGPromptBuilder` isolates untrusted document chunks inside `<retrieved_context>` tags, and `CitationValidator` audits every `[N]` reference against the active context window.
 - **Cooperative SSE & AG-UI Streaming:** Real-time token streams enforce first-token (`20s`), idle (`30s`), and total (`120s`) watchdogs with `15s` heartbeat pings—persisting the assistant turn only after full stream completion.
-
 ---
 
 ## Table of Contents
@@ -40,6 +56,9 @@ Most RAG prototypes fail under real traffic because they block HTTP threads on s
 7. [API Reference](#7-api-reference)
 8. [Local Development Setup](#8-local-development-setup)
 9. [Operations & SRE Runbook](#9-operations--sre-runbook)
+10. [Contributing & Community](#contributing--community)
+11. [License](#license)
+
 
 ---
 
@@ -617,6 +636,22 @@ LIMIT 20;
 
 ---
 
+## Contributing & Community
+
+Contributions, bug reports, and architecture discussions are welcome!
+
+- **Companion Frontend:** [Outbox-RAG-Frontend](https://github.com/theeaashish/Outbox-RAG-Frontend) (Next.js UI for document ingestion and citation-backed RAG chat)
+- **Contributing Guide:** See [CONTRIBUTING.md](CONTRIBUTING.md) for local setup and PR guidelines
+- **Questions & Ideas:** Start a thread in [GitHub Discussions](https://github.com/theeaashish/Outbox-RAG/discussions)
+- **Security:** See [SECURITY.md](SECURITY.md) for responsible disclosure
+- **Code of Conduct:** See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
+
+### Support This Project
+
+If **Outbox-RAG** helps you build more reliable Retrieval-Augmented Generation systems, please consider giving the repository a **Star** — it helps other developers discover it!
+
+---
+
 ## License
 
-Distributed under the MIT License. See `LICENSE` for more information.
+Distributed under the MIT License. See [LICENSE](LICENSE) for more information.
