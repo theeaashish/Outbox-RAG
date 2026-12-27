@@ -48,7 +48,12 @@ class LocalFilesystemStorage(StorageService):
     def _resolve_safe_path(self, path: str) -> Path:
         """Resolve a relative key and refuse path traversal outside the root."""
 
-        if not path or path.startswith("/") or ".." in Path(path).parts:
+        if (
+            not path
+            or "\x00" in path
+            or path.startswith("/")
+            or ".." in Path(path).parts
+        ):
             logger.warning(
                 "Rejected invalid local storage path",
                 extra={"operation": "resolve_path"},

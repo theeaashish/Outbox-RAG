@@ -27,6 +27,7 @@ from app.core.logging.files import LogFile
 from app.core.logging.formatting import EventFormatter
 from app.core.logging.middleware import LoggedAPI, log_request_start
 from app.db.models.enums import OutboxEventType
+from app.worker.logging_setup import enter_task, exit_task
 from app.worker.tasks import outbox_tasks
 
 ZONE = ZoneInfo("Asia/Kolkata")
@@ -341,5 +342,34 @@ def test_outbox_and_celery_task_propagation(monkeypatch):
         assert result.result == Trace(str(document_id), parent.request_id, result.id)
         assert current_trace.get() is parent
 
+    finally:
+        current_trace.reset(token)
+
+
+def test_exit_task_handles_missing_or_reused_trace_token():
+    """Skip reset safely when task_prerun did not set a token or postrun repeats."""
+
+    outer = Trace(flow_id=str(uuid4()), request_id=str(uuid4()))
+    token = current_trace.set(outer)
+
+    try:
+        exit_task(
+            SimpleNamespace(name="no_token", request=SimpleNamespace()), "FAILURE"
+        )
+        assert current_trace.get() is outer
+
+        exit_task(SimpleNamespace(name="no_request", request=None), "FAILURE")
+        assert current_trace.get() is outer
+
+        request = SimpleNamespace(headers={"flow_id": str(uuid4())})
+        task = SimpleNamespace(name="repeat", request=request)
+        enter_task(task, str(uuid4()))
+        assert current_trace.get() is not outer
+
+        exit_task(task, "SUCCESS")
+        assert current_trace.get() is outer
+
+        exit_task(task, "SUCCESS")
+        assert current_trace.get() is outer
     finally:
         current_trace.reset(token)

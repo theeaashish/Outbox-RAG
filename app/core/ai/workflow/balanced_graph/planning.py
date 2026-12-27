@@ -54,6 +54,9 @@ def _planner_prompt(state: BalancedRagState, limit: int) -> list[ChatMessage]:
 def _valid_queries(plan: QueryPlanOutput, limit: int) -> list[str]:
     """Filter, deduplicate, and cap planned search queries up to the limit."""
 
+    if limit <= 0:
+        return []
+
     queries: list[str] = []
     seen: set[str] = set()
 
@@ -71,7 +74,7 @@ def _valid_queries(plan: QueryPlanOutput, limit: int) -> list[str]:
         queries.append(query)
         seen.add(key)
 
-        if len(queries) == limit:
+        if len(queries) >= limit:
             break
 
     return queries

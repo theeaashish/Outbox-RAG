@@ -76,4 +76,8 @@ def exit_task(task: Any, state: str, **kwargs: Any) -> None:
     try:
         logger.debug("Task finished", extra={"task_name": task.name, "status": state})
     finally:
-        current_trace.reset(task.request.trace_token)
+        request = getattr(task, "request", None)
+        token = getattr(request, "trace_token", None)
+        if request is not None and token is not None:
+            request.trace_token = None
+            current_trace.reset(token)

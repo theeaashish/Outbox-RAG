@@ -28,7 +28,7 @@ def _refiner_prompt(state: BalancedRagState) -> list[ChatMessage]:
         "\n".join(f"- {key}" for key in attempted) if attempted else "(none)"
     )
     evidence_lines = [
-        f"- {hit.document_title}: {' '.join(hit.content.split())[:120]}"
+        f"- {' '.join(hit.document_title.split())[:120]}: {' '.join(hit.content.split())[:120]}"
         for hit in state["retrieved_chunks"]
     ]
     evidence_block = (
@@ -170,7 +170,7 @@ def evaluate_and_refine(
         logger.info("Retrieval refinement proposed follow-up query", extra=extra)
         summary = "Running one follow-up search to gather more evidence."
         update["planned_queries"] = [refined_query]
-        update["hop_count"] = 1
+        update["hop_count"] = state["hop_count"] + 1
         goto: Literal["retrieve_sources", "synthesize"] = "retrieve_sources"
     else:
         log = logger.info if outcome == "no_query" else logger.warning

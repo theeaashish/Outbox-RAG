@@ -133,6 +133,30 @@ class BalancedWorkflowConfig:
     refiner_max_output_tokens: int
     stream_max_buffered_characters: int
 
+    def __post_init__(self) -> None:
+        """Validate workflow bounds even when constructed outside ``Settings``."""
+        bounds: tuple[tuple[str, int | float, int | float, int | float], ...] = (
+            ("max_hops", self.max_hops, 0, 1),
+            ("max_planned_queries", self.max_planned_queries, 1, 2),
+            ("per_query_limit", self.per_query_limit, 1, 10),
+            ("max_context_chunks", self.max_context_chunks, 1, 20),
+            ("max_context_characters", self.max_context_characters, 500, 64_000),
+            ("min_sufficient_chunks", self.min_sufficient_chunks, 1, 10),
+            ("min_top_similarity", self.min_top_similarity, 0.0, 1.0),
+            ("planner_timeout_seconds", self.planner_timeout_seconds, 1.0, 20.0),
+            ("refiner_timeout_seconds", self.refiner_timeout_seconds, 1.0, 20.0),
+            ("embedding_timeout_seconds", self.embedding_timeout_seconds, 1.0, 20.0),
+            ("search_timeout_seconds", self.search_timeout_seconds, 1.0, 20.0),
+            ("planner_max_output_tokens", self.planner_max_output_tokens, 64, 1024),
+            ("refiner_max_output_tokens", self.refiner_max_output_tokens, 64, 1024),
+        )
+        for name, value, low, high in bounds:
+            if not (low <= value <= high):
+                raise ValueError(f"{name} must be between {low} and {high}")
+
+        if self.stream_max_buffered_characters < 1:
+            raise ValueError("stream_max_buffered_characters must be at least 1")
+
     @classmethod
     def from_settings(cls, app_settings: Settings) -> BalancedWorkflowConfig:
         """Build a run-scoped configuration snapshot from application settings."""
