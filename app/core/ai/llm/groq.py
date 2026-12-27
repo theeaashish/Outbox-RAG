@@ -43,7 +43,11 @@ from app.core.ai.llm.models import (
     LLMUsage,
 )
 from app.core.config import settings
-from app.core.exceptions import AIServiceException, StructuredOutputException
+from app.core.exceptions import (
+    AIServiceException,
+    StructuredOutputException,
+    TransientAIServiceException,
+)
 from app.db.models.enums import MessageRole
 
 logger = logging.getLogger(__name__)
@@ -210,12 +214,19 @@ class GroqLLMProvider(LLMProvider):
                 extra={
                     "model": self._model_name,
                     "error_type": type(exc).__name__,
-                    "is_transient": classified.status_code >= 500,
+                    "is_transient": isinstance(classified, TransientAIServiceException),
                     "duration_ms": round((perf_counter() - started) * 1000, 2),
                 },
             )
             raise classified from exc
         except (groq.GroqError, httpx.RequestError, json.JSONDecodeError) as exc:
+            if isinstance(exc.__cause__, ProviderRequestCancelled):
+                logger.debug(
+                    "Structured LLM request cancelled",
+                    extra={"model": self._model_name},
+                )
+                raise exc.__cause__
+
             classified = classify_ai_exception(exc)
 
             logger.warning(
@@ -223,7 +234,7 @@ class GroqLLMProvider(LLMProvider):
                 extra={
                     "model": self._model_name,
                     "error_type": type(exc).__name__,
-                    "is_transient": classified.status_code >= 500,
+                    "is_transient": isinstance(classified, TransientAIServiceException),
                     "duration_ms": round((perf_counter() - started) * 1000, 2),
                 },
             )
@@ -405,7 +416,7 @@ class GroqLLMProvider(LLMProvider):
                 extra={
                     "model": self._model_name,
                     "error_type": type(exc).__name__,
-                    "is_transient": classified.status_code >= 500,
+                    "is_transient": isinstance(classified, TransientAIServiceException),
                 },
             )
             raise classified from exc

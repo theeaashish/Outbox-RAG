@@ -243,3 +243,80 @@ def test_get_embedding_generator_switches_by_provider(
         assert isinstance(get_embedding_generator(), GeminiEmbeddingGenerator)
     finally:
         get_embedding_generator.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, -1, float("nan"), float("inf"), float("-inf")],
+)
+def test_jina_init_rejects_invalid_timeout_seconds(bad_timeout: float):
+    with pytest.raises(ValueError, match="finite positive"):
+        JinaEmbeddingGenerator(api_key="jina-test-key", timeout_seconds=bad_timeout)
+
+
+@pytest.mark.parametrize(
+    ("bad_timeout", "expected_error"),
+    [
+        (0, AIProviderTimeoutException),
+        (-0.5, AIProviderTimeoutException),
+        (float("nan"), ValueError),
+        (float("inf"), ValueError),
+        (float("-inf"), ValueError),
+    ],
+)
+def test_jina_embed_query_validates_timeout_before_spawning_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    bad_timeout: float,
+    expected_error: type[Exception],
+):
+    spawned = False
+
+    def fail_transport(*args: Any, **kwargs: Any) -> Any:
+        nonlocal spawned
+        spawned = True
+        raise AssertionError("DeadlineHTTPTransport should not be created")
+
+    monkeypatch.setattr(
+        "app.core.ai.embeddings.jina.DeadlineHTTPTransport", fail_transport
+    )
+    generator = JinaEmbeddingGenerator(api_key="jina-test-key")
+    with pytest.raises(expected_error):
+        generator.embed_query("hello", timeout_seconds=bad_timeout)
+    assert not spawned
+    assert generator._clients.bounded_client is None
+    assert generator._clients.bounded_transport is None
+
+
+def test_jina_close_cleans_up_remaining_clients_on_partial_failure():
+    from unittest.mock import MagicMock
+
+    generator = JinaEmbeddingGenerator(api_key="jina-test-key")
+    primary = MagicMock()
+    primary.close.side_effect = RuntimeError("primary close failed")
+    bounded_client = MagicMock()
+    bounded_transport = MagicMock()
+
+    generator._clients.client = primary
+    generator._clients.bounded_client = bounded_client
+    generator._clients.bounded_transport = bounded_transport
+
+    with pytest.raises(RuntimeError, match="primary close failed"):
+        generator.close()
+
+    primary.close.assert_called_once()
+    bounded_client.close.assert_called_once()
+    bounded_transport.close.assert_called_once()
+    assert generator._clients.client is None
+    assert generator._clients.bounded_client is None
+    assert generator._clients.bounded_transport is None
+
+
+def test_jina_generator_is_not_retained_by_atexit():
+    import gc
+    import weakref
+
+    generator = JinaEmbeddingGenerator(api_key="jina-test-key")
+    ref = weakref.ref(generator)
+    del generator
+    gc.collect()
+    assert ref() is None

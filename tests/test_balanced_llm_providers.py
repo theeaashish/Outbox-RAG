@@ -1164,3 +1164,159 @@ def test_one_hop_refinement_failed_second_search_preserves_initial_hits(
     ]
     (context,) = [e["context"] for e in events if e["kind"] == "citations"]
     assert [c.chunk_id for c in context.chunks] == [pass0_dto.chunk_id]
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_transient"),
+    [(400, False), (401, False), (503, True)],
+)
+@pytest.mark.parametrize("streamed", [False, True])
+def test_provider_failure_logs_accurate_is_transient(
+    transport: ProviderTransport,
+    caplog: pytest.LogCaptureFixture,
+    status: int,
+    expected_transient: bool,
+    streamed: bool,
+) -> None:
+    transport.handler = lambda _: httpx.Response(
+        status,
+        json={"error": {"code": status, "message": "test error"}},
+    )
+    with caplog.at_level("WARNING"), pytest.raises(AIServiceException):
+        if streamed:
+            list(transport.provider.stream(MESSAGES, timeout_seconds=6))
+        else:
+            transport.provider.generate_structured(
+                MESSAGES, QueryPlanOutput, timeout_seconds=6, max_output_tokens=256
+            )
+    records = [r for r in caplog.records if hasattr(r, "is_transient")]
+    assert len(records) == 1
+    assert records[0].is_transient is expected_transient  # type: ignore[attr-defined]
+
+
+def test_groq_generate_structured_propagates_provider_request_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from app.core.ai._deadline_transport import ProviderRequestCancelled
+
+    transport = ProviderTransport("groq", monkeypatch)
+
+    def cancel(_request: httpx.Request) -> httpx.Response:
+        raise ProviderRequestCancelled
+
+    transport.handler = cancel
+    with caplog.at_level("WARNING"), pytest.raises(ProviderRequestCancelled):
+        transport.provider.generate_structured(
+            MESSAGES, QueryPlanOutput, timeout_seconds=6, max_output_tokens=256
+        )
+    assert not [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+def test_deadline_http_transport_close_clears_references_and_is_synchronized() -> None:
+    from app.core.ai._deadline_transport import DeadlineHTTPTransport
+
+    transport = DeadlineHTTPTransport()
+    portal, client = transport._connection()
+    assert transport._portal is portal
+    assert transport._client is client
+
+    transport.close()
+    assert transport._portal is None
+    assert transport._client is None
+
+    # Second close is safe and remains clear.
+    transport.close()
+    assert transport._portal is None
+    assert transport._client is None
+
+    # If a resource close callback fails, references are still cleared.
+    def boom() -> None:
+        raise RuntimeError("close failure")
+
+    transport._connection()
+    transport._resources.callback(boom)
+    with pytest.raises(RuntimeError, match="close failure"):
+        transport.close()
+    assert transport._portal is None
+    assert transport._client is None
+
+    # Calling close() while holding the lock blocks until released (synchronized).
+    entered = Event()
+    release = Event()
+
+    def close_in_worker() -> None:
+        entered.set()
+        transport.close()
+        release.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transport._lock:
+            future = executor.submit(close_in_worker)
+            assert entered.wait(2)
+            assert not release.wait(0.05)
+        future.result(timeout=2)
+    assert release.is_set()
+
+
+def test_stream_langchain_chunks_handles_partial_and_none_usage_metadata() -> None:
+    from langchain_core.messages import AIMessageChunk
+
+    from app.core.ai.llm._bounded_stream import stream_langchain_chunks
+
+    chunks = [
+        AIMessageChunk.model_construct(
+            content="a",
+            response_metadata={},
+            usage_metadata={"input_tokens": 5},  # type: ignore[arg-type]
+        ),
+        AIMessageChunk.model_construct(
+            content="b",
+            response_metadata={},
+            usage_metadata={"input_tokens": None, "output_tokens": 3},  # type: ignore[arg-type]
+        ),
+        AIMessageChunk.model_construct(
+            content="c",
+            response_metadata={"finish_reason": "stop"},
+            usage_metadata={"input_tokens": 6, "output_tokens": None},  # type: ignore[arg-type]
+        ),
+    ]
+    events = list(
+        stream_langchain_chunks(
+            iter(chunks),
+            model="test-model",
+            message_count=1,
+            normalize_finish_reason=lambda r: r,
+        )
+    )
+    assert events[-1] == LLMStreamCompletion(
+        model="test-model",
+        finish_reason="stop",
+        usage=LLMUsage(prompt_tokens=6, completion_tokens=3, total_tokens=9),
+    )
+
+    partial_only = [
+        AIMessageChunk.model_construct(
+            content="x",
+            response_metadata={},
+            usage_metadata={},  # type: ignore[arg-type]
+        ),
+        AIMessageChunk.model_construct(
+            content="y",
+            response_metadata={"finish_reason": "stop"},
+            usage_metadata={"total_tokens": 4},  # type: ignore[arg-type]
+        ),
+    ]
+    events_partial = list(
+        stream_langchain_chunks(
+            iter(partial_only),
+            model="test-model",
+            message_count=1,
+            normalize_finish_reason=lambda r: r,
+        )
+    )
+    assert events_partial[-1] == LLMStreamCompletion(
+        model="test-model",
+        finish_reason="stop",
+        usage=LLMUsage(prompt_tokens=None, completion_tokens=None, total_tokens=4),
+    )

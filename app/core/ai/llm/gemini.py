@@ -46,7 +46,7 @@ from app.core.ai.llm.models import (
     LLMUsage,
 )
 from app.core.config import settings
-from app.core.exceptions import AIServiceException
+from app.core.exceptions import AIServiceException, TransientAIServiceException
 from app.db.models.enums import MessageRole
 
 logger = logging.getLogger(__name__)
@@ -198,7 +198,7 @@ class GeminiLLMProvider(LLMProvider):
                 extra={
                     "model": self._model_name,
                     "error_type": type(exc).__name__,
-                    "is_transient": classified.status_code >= 500,
+                    "is_transient": isinstance(classified, TransientAIServiceException),
                     "duration_ms": round((perf_counter() - started) * 1000, 2),
                 },
             )
@@ -359,7 +359,7 @@ class GeminiLLMProvider(LLMProvider):
                 extra={
                     "model": self._model_name,
                     "error_type": type(exc).__name__,
-                    "is_transient": classified.status_code >= 500,
+                    "is_transient": isinstance(classified, TransientAIServiceException),
                 },
             )
             raise classified from exc

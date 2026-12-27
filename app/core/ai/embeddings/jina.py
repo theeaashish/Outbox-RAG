@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import logging
-from atexit import register
+import math
 from collections.abc import Sequence
+from contextlib import ExitStack
 from threading import Lock
 from time import perf_counter
 from typing import Any, Final
+from weakref import finalize
 
 import httpx
 from pydantic import SecretStr
@@ -18,13 +20,53 @@ from app.core.ai.classification import classify_ai_exception
 from app.core.ai.embeddings.base import EmbeddingGenerator, validate_embedding_vector
 from app.core.config import settings
 from app.core.constants import EMBEDDING_DIMENSION
-from app.core.exceptions import AIServiceException, ValidationException
+from app.core.exceptions import (
+    AIProviderTimeoutException,
+    AIServiceException,
+    ValidationException,
+)
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_BASE_URL: Final[str] = "https://api.jina.ai/v1/embeddings"
 _DEFAULT_BATCH_SIZE: Final[int] = 64
 _DEFAULT_TIMEOUT_SECONDS: Final[float] = 60.0
+
+
+def _validate_request_timeout(timeout_seconds: float) -> None:
+    if not math.isfinite(timeout_seconds):
+        raise ValueError("Provider timeout must be finite")
+    if timeout_seconds <= 0:
+        raise AIProviderTimeoutException("Provider time budget is exhausted")
+
+
+class _OwnedClients:
+    """Own lazily created HTTP clients without retaining the generator in atexit."""
+
+    def __init__(self, *, owns_client: bool, client: httpx.Client | None) -> None:
+        self.lock = Lock()
+        self.owns_client = owns_client
+        self.client = client
+        self.bounded_client: httpx.Client | None = None
+        self.bounded_transport: DeadlineHTTPTransport | None = None
+
+    def close(self) -> None:
+        with self.lock:
+            client = self.client if self.owns_client else None
+            if self.owns_client:
+                self.client = None
+            bounded_client = self.bounded_client
+            self.bounded_client = None
+            bounded_transport = self.bounded_transport
+            self.bounded_transport = None
+
+            with ExitStack() as stack:
+                if bounded_transport is not None:
+                    stack.callback(bounded_transport.close)
+                if bounded_client is not None:
+                    stack.callback(bounded_client.close)
+                if client is not None:
+                    stack.callback(client.close)
 
 
 class JinaEmbeddingGenerator(EmbeddingGenerator):
@@ -42,6 +84,8 @@ class JinaEmbeddingGenerator(EmbeddingGenerator):
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be at least 1")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be a finite positive number")
 
         self._model_name = model_name or settings.jina_embedding_model
         if api_key is None:
@@ -54,42 +98,35 @@ class JinaEmbeddingGenerator(EmbeddingGenerator):
         self._batch_size = batch_size
         self._timeout_seconds = timeout_seconds
 
-        self._client_lock = Lock()
-        self._client = client
-        self._owns_client = client is None
-        self._bounded_client: httpx.Client | None = None
-        self._bounded_transport: DeadlineHTTPTransport | None = None
+        self._clients = _OwnedClients(owns_client=client is None, client=client)
 
-        if self._owns_client:
-            register(self.close)
+        if self._clients.owns_client:
+            finalize(self, self._clients.close)
 
     def close(self) -> None:
         """Close any lazily-initialized HTTP clients owned by this generator."""
-        with self._client_lock:
-            if self._owns_client and self._client is not None:
-                self._client.close()
-                self._client = None
-            if self._bounded_client is not None:
-                self._bounded_client.close()
-                self._bounded_client = None
-            if self._bounded_transport is not None:
-                self._bounded_transport.close()
-                self._bounded_transport = None
+        self._clients.close()
 
     def _get_client(self) -> httpx.Client:
-        with self._client_lock:
-            if self._client is None:
-                self._client = httpx.Client(
+        with self._clients.lock:
+            if self._clients.client is None:
+                self._clients.client = httpx.Client(
                     timeout=httpx.Timeout(self._timeout_seconds)
                 )
-            return self._client
+            return self._clients.client
 
     def _get_bounded_client(self) -> httpx.Client:
-        with self._client_lock:
-            if self._bounded_client is None:
-                self._bounded_transport = DeadlineHTTPTransport()
-                self._bounded_client = httpx.Client(transport=self._bounded_transport)
-            return self._bounded_client
+        with self._clients.lock:
+            if self._clients.bounded_client is None:
+                transport = DeadlineHTTPTransport()
+                try:
+                    client = httpx.Client(transport=transport)
+                except BaseException:
+                    transport.close()
+                    raise
+                self._clients.bounded_transport = transport
+                self._clients.bounded_client = client
+            return self._clients.bounded_client
 
     def _log_completion(self, started: float, count: int) -> None:
         """Log embedding completion duration and escalate to WARNING when slow."""
@@ -169,6 +206,7 @@ class JinaEmbeddingGenerator(EmbeddingGenerator):
                 self._base_url, headers=headers, json=body
             )
         else:
+            _validate_request_timeout(timeout_seconds)
             deadline = ProviderRequestDeadline(timeout_seconds)
             client = self._get_bounded_client()
             request_timeout = httpx.Timeout(max(timeout_seconds, 0.001))
@@ -198,6 +236,8 @@ class JinaEmbeddingGenerator(EmbeddingGenerator):
             raise ValidationException("Query text must be a string")
         if not text.strip():
             raise ValidationException("Query text cannot be empty")
+        if timeout_seconds is not None:
+            _validate_request_timeout(timeout_seconds)
 
         logger.info(
             "Generating embeddings",

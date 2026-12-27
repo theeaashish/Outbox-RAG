@@ -168,4 +168,9 @@ class DeadlineHTTPTransport(httpx.BaseTransport):
         )
 
     def close(self) -> None:
-        self._resources.close()
+        with self._lock:
+            try:
+                self._resources.close()
+            finally:
+                self._portal = None
+                self._client = None

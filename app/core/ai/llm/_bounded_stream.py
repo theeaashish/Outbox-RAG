@@ -157,6 +157,14 @@ def stream_langchain_chunks(
     )
 
 
+def _max_optional(previous: int | None, current: int | None) -> int | None:
+    if previous is None:
+        return current
+    if current is None:
+        return previous
+    return max(previous, current)
+
+
 def _langchain_chunks(
     source: Iterator[BaseMessageChunk],
     model: str,
@@ -189,18 +197,22 @@ def _langchain_chunks(
                     and chunk.usage_metadata is not None
                 ):
                     current = chunk.usage_metadata
+                    input_tokens = current.get("input_tokens")
+                    output_tokens = current.get("output_tokens")
+                    total_tokens = current.get("total_tokens")
                     if usage is None:
-                        usage = LLMUsage(
-                            current["input_tokens"],
-                            current["output_tokens"],
-                            current["total_tokens"],
-                        )
+                        usage = LLMUsage(input_tokens, output_tokens, total_tokens)
                     else:
-                        prompt = max(usage.prompt_tokens or 0, current["input_tokens"])
-                        completion = max(
-                            usage.completion_tokens or 0, current["output_tokens"]
+                        prompt = _max_optional(usage.prompt_tokens, input_tokens)
+                        completion = _max_optional(
+                            usage.completion_tokens, output_tokens
                         )
-                        usage = LLMUsage(prompt, completion, prompt + completion)
+                        total = (
+                            prompt + completion
+                            if prompt is not None and completion is not None
+                            else _max_optional(usage.total_tokens, total_tokens)
+                        )
+                        usage = LLMUsage(prompt, completion, total)
 
                 yield extract_answer_text(chunk.content), finish, usage
     except AIServiceException:

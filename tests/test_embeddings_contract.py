@@ -12,7 +12,9 @@ from anyio import sleep
 from google.genai.errors import APIError, ClientError, ServerError
 from langchain_core.embeddings import Embeddings
 
+from app.core.ai.embeddings.base import EmbeddingGenerator
 from app.core.ai.embeddings.gemini import GeminiEmbeddingGenerator
+from app.core.ai.embeddings.jina import JinaEmbeddingGenerator
 from app.core.config import settings
 from app.core.constants import EMBEDDING_DIMENSION
 from app.core.exceptions import (
@@ -464,3 +466,69 @@ def test_search_similar_rejects_non_positive_limit():
             embedding=valid_vec,
             limit=0,
         )
+
+
+# ==============================================================================
+# Shared Jina / Gemini Contract Coverage
+# ==============================================================================
+
+
+@pytest.fixture(params=["gemini", "jina"])
+def contract_generator(request: pytest.FixtureRequest) -> EmbeddingGenerator:
+    if request.param == "gemini":
+        return GeminiEmbeddingGenerator(embeddings=_MockEmbeddings())
+    vector = _make_vector()
+    return JinaEmbeddingGenerator(
+        api_key="jina-test-key",
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {"index": i, "embedding": vector}
+                            for i in range(len(json.loads(req.content)["input"]))
+                        ]
+                    },
+                )
+            )
+        ),
+    )
+
+
+@pytest.mark.parametrize("invalid_query", ["", "   ", "\t\n"])
+def test_shared_embed_query_rejects_blank(
+    contract_generator: EmbeddingGenerator, invalid_query: str
+):
+    with pytest.raises(ValidationException, match="Query text cannot be empty"):
+        contract_generator.embed_query(invalid_query)
+
+
+@pytest.mark.parametrize("invalid_query", [None, 123, ["list"], {"dict": 1}])
+def test_shared_embed_query_rejects_non_string(
+    contract_generator: EmbeddingGenerator, invalid_query: Any
+):
+    with pytest.raises(ValidationException, match="Query text must be a string"):
+        contract_generator.embed_query(invalid_query)  # type: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize("invalid_batch", ["str", b"bytes", None, 123])
+def test_shared_embed_documents_rejects_non_sequence(
+    contract_generator: EmbeddingGenerator, invalid_batch: Any
+):
+    with pytest.raises(
+        ValidationException, match="Document batch must be a sequence of strings"
+    ):
+        contract_generator.embed_documents(invalid_batch)  # type: ignore[reportArgumentType]
+
+
+def test_shared_embed_documents_rejects_empty_batch(
+    contract_generator: EmbeddingGenerator,
+):
+    with pytest.raises(ValidationException, match="Document batch cannot be empty"):
+        contract_generator.embed_documents([])
+
+
+def test_shared_embed_query_happy_path(contract_generator: EmbeddingGenerator):
+    result = contract_generator.embed_query("valid search query")
+    assert len(result) == EMBEDDING_DIMENSION
