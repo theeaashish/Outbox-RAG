@@ -24,7 +24,7 @@ def test_balanced_settings_defaults() -> None:
     app_settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
     assert app_settings.balanced_enabled is False
-    assert app_settings.balanced_max_hops == 0
+    assert app_settings.balanced_max_hops == 1
     assert app_settings.balanced_max_planned_queries == 2
     assert app_settings.balanced_per_query_limit == 4
     assert app_settings.balanced_max_context_chunks == 8
@@ -80,11 +80,11 @@ def test_balanced_settings_validation_bounds(
 
 def test_balanced_feature_flag_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("BALANCED_ENABLED", "true")
-    monkeypatch.setenv("BALANCED_MAX_HOPS", "1")
+    monkeypatch.setenv("BALANCED_MAX_HOPS", "0")
     app_settings = Settings(_env_file=None)  # type: ignore[call-arg]
 
     assert app_settings.balanced_enabled is True
-    assert app_settings.balanced_max_hops == 1
+    assert app_settings.balanced_max_hops == 0
 
 
 def test_chat_effort_enum_values() -> None:
@@ -130,7 +130,7 @@ def test_workflow_dependencies_and_lifecycle_contract() -> None:
         config=config,
     )
 
-    assert deps.config.max_hops == 0
+    assert deps.config.max_hops == 1
     assert deps.assistant_message_id == asst_id
     assert deps.lifecycle.accepts_provider_output() is True
     stream = MagicMock()

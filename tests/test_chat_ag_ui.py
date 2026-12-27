@@ -7,8 +7,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID, uuid4
 
 import pytest
+from ag_ui.core import PROTOCOL_VERSION
+from ag_ui.core.events import Event as AGUIEvent
 from ag_ui.encoder import EventEncoder
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 
 from app.core.ai.context.models import AssembledContext, ContextChunk
 from app.core.ai.llm.models import (
@@ -20,6 +23,7 @@ from app.core.ai.routing.models import (
     QueryRoutingDecision,
     RoutingReason,
 )
+from app.core.ai.workflow.models import ChatEffort
 from app.core.config import settings
 from app.core.exceptions import (
     AIServiceException,
@@ -32,6 +36,22 @@ from app.dependencies.auth import get_current_user
 from app.dependencies.chat import get_chat_controller
 from app.main import app
 from app.modules.chat.controller import ChatController
+from app.modules.chat.events import (
+    ChatStreamCitations,
+    ChatStreamComplete,
+    ChatStreamEvent,
+    ChatStreamEventType,
+    ChatStreamMetadata,
+    ChatStreamReasoningDelta,
+    ChatStreamReasoningLifecycle,
+    ChatStreamStep,
+    ChatStreamToken,
+    ChatStreamToolCallArgs,
+    ChatStreamToolCallEnd,
+    ChatStreamToolCallResult,
+    ChatStreamToolCallStart,
+)
+from app.modules.chat.mapper import to_sse_event
 from app.modules.chat.protocol.adapter import AGUIProtocolAdapter
 from app.modules.chat.protocol.mapper import (
     to_citations_event,
@@ -43,15 +63,22 @@ from app.modules.chat.protocol.schemas import AGUIMessageInput, RunAgentInput
 from app.modules.chat.service import (
     ChatEventStream,
     ChatService,
-    ChatStreamCitations,
-    ChatStreamComplete,
-    ChatStreamEvent,
-    ChatStreamEventType,
-    ChatStreamMetadata,
-    ChatStreamToken,
     PreparedChatTurn,
 )
 from app.modules.chat.streaming import ChatStreamCancelReason, ChatStreamLifecycle
+
+_AGUI_EVENT_ADAPTER = TypeAdapter(AGUIEvent)
+
+
+def _decode_ag_ui_frame(frame: bytes) -> dict[str, Any]:
+    """Decode one SSE frame and validate it with the installed AG-UI SDK."""
+
+    text = frame.decode("utf-8")
+    assert text.startswith("data: ")
+    assert text.endswith("\n\n")
+    payload = json.loads(text[6:])
+    validated = _AGUI_EVENT_ADAPTER.validate_python(payload)
+    return validated.model_dump(mode="json", by_alias=True, exclude_none=True)
 
 
 def _make_fake_user() -> User:
@@ -802,7 +829,8 @@ def test_v2_stream_route_validation_thread_id_mismatch():
         app.dependency_overrides.clear()
 
 
-def test_v2_stream_route_validation_thread_id_invalid_uuid():
+@pytest.mark.parametrize("bad_thread_id", ["not-a-uuid", ""])
+def test_v2_stream_route_validation_thread_id_invalid_uuid(bad_thread_id: str):
     conv_id = uuid4()
     client = TestClient(app)
 
@@ -811,7 +839,7 @@ def test_v2_stream_route_validation_thread_id_invalid_uuid():
 
     try:
         payload = {
-            "threadId": "not-a-uuid",
+            "threadId": bad_thread_id,
             "messages": [{"role": "user", "content": "Valid query"}],
         }
         res = client.post(
@@ -1439,6 +1467,7 @@ def test_v2_stream_route_accepts_omitted_and_fast_effort(
             forwarded_props.get("model") if isinstance(forwarded_props, dict) else None
         )
         assert call_kwargs["model"] == expected_model
+        assert call_kwargs["effort"] == ChatEffort.FAST
         assert call_kwargs["client_run_id"] is None
         assert call_kwargs["conversation_id"] == conv_id
 
@@ -1454,11 +1483,48 @@ def test_v2_stream_route_accepts_omitted_and_fast_effort(
         app.dependency_overrides.clear()
 
 
-@pytest.mark.parametrize("effort_value", ["balanced", " BALANCED "])
-def test_v2_stream_route_rejects_balanced_during_phase_a(
+@pytest.mark.parametrize(
+    ("effort_value", "model"),
+    [
+        ("balanced", None),
+        (" BALANCED ", "gemini-3.5-flash-lite"),
+    ],
+)
+def test_v2_stream_route_forwards_balanced_effort_to_controller(
     effort_value: str,
-    monkeypatch: pytest.MonkeyPatch,
+    model: str | None,
 ):
+    conv_id = uuid4()
+    client = TestClient(app)
+    fake_user = _make_fake_user()
+    mock_controller = _mock_ag_ui_controller(conv_id, run_id_override="srv-run-bal")
+
+    app.dependency_overrides[get_current_user] = lambda: fake_user
+    app.dependency_overrides[get_chat_controller] = lambda: mock_controller
+
+    try:
+        forwarded_props: dict[str, Any] = {"effort": effort_value}
+        if model is not None:
+            forwarded_props["model"] = model
+        res = client.post(
+            f"/api/v2/conversations/{conv_id}/messages/stream",
+            json={
+                "messages": [{"role": "user", "content": "Explain architecture"}],
+                "forwardedProps": forwarded_props,
+            },
+        )
+        assert res.status_code == 200
+        mock_controller.stream_ag_ui_message.assert_called_once()
+        call_kwargs = mock_controller.stream_ag_ui_message.call_args.kwargs
+        assert call_kwargs["effort"] == ChatEffort.BALANCED
+        assert call_kwargs["model"] == model
+        assert call_kwargs["client_run_id"] is None
+        assert call_kwargs["conversation_id"] == conv_id
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_v2_stream_route_ignores_prior_tool_and_reasoning_messages():
     conv_id = uuid4()
     client = TestClient(app)
     fake_user = _make_fake_user()
@@ -1468,21 +1534,37 @@ def test_v2_stream_route_rejects_balanced_during_phase_a(
     app.dependency_overrides[get_chat_controller] = lambda: mock_controller
 
     try:
-        # Phase A must reject balanced even if balanced_enabled=True
-        monkeypatch.setattr(settings, "balanced_enabled", True)
         res = client.post(
             f"/api/v2/conversations/{conv_id}/messages/stream",
             json={
                 "threadId": str(conv_id),
-                "messages": [{"role": "user", "content": "Explain architecture"}],
-                "forwardedProps": {"effort": effort_value},
+                "messages": [
+                    {"role": "reasoning", "content": "Do not enter prompt"},
+                    {"role": "tool", "content": '{"status":"ok"}'},
+                    {"role": "user", "content": "Actual question"},
+                ],
+                "forwardedProps": {"effort": "balanced"},
             },
         )
-        assert res.status_code == 400
-        assert res.json()["error"]["message"] == "Balanced mode is not enabled yet"
-        mock_controller.stream_ag_ui_message.assert_not_called()
+        assert res.status_code == 200
+        mock_controller.stream_ag_ui_message.assert_called_once()
+        call_kwargs = mock_controller.stream_ag_ui_message.call_args.kwargs
+        assert call_kwargs["content"] == "Actual question"
+        assert call_kwargs["effort"] == ChatEffort.BALANCED
     finally:
         app.dependency_overrides.clear()
+
+
+def test_v2_stream_route_sets_server_protocol_version_when_omitted():
+    asst_id = uuid4()
+    adapter = AGUIProtocolAdapter(
+        run_id="run-no-ver",
+        thread_id=str(uuid4()),
+        assistant_message_id=asst_id,
+    )
+    event = _decode_ag_ui_frame(adapter.on_start()[0])
+    assert event["type"] == "RUN_STARTED"
+    assert event["protocolVersion"] == PROTOCOL_VERSION
 
 
 @pytest.mark.parametrize("effort_value", ["deep", " DEEP "])
@@ -1620,10 +1702,25 @@ def test_v2_stream_route_rejects_unavailable_effort_before_persisting_user_turn(
     client = TestClient(app)
     app.dependency_overrides[get_current_user] = lambda: fake_user
     app.dependency_overrides[get_chat_controller] = lambda: controller
-    monkeypatch.setattr(settings, "balanced_enabled", True)
 
     try:
-        for effort_val in ("balanced", "deep", 42, None):
+        # With flag disabled, balanced is rejected by ChatService before persistence.
+        monkeypatch.setattr(settings, "balanced_enabled", False)
+        for effort_val in ("balanced", " BALANCED "):
+            res = client.post(
+                f"/api/v2/conversations/{conv_id}/messages/stream",
+                json={
+                    "threadId": str(conv_id),
+                    "messages": [{"role": "user", "content": "Should not persist"}],
+                    "forwardedProps": {"effort": effort_val},
+                },
+            )
+            assert res.status_code == 400
+            assert res.json()["error"]["message"] == "Balanced mode is not enabled yet"
+
+        # Even with flag enabled, deep and invalid values are rejected before persistence.
+        monkeypatch.setattr(settings, "balanced_enabled", True)
+        for effort_val in ("deep", 42, None):
             res = client.post(
                 f"/api/v2/conversations/{conv_id}/messages/stream",
                 json={
@@ -1641,3 +1738,549 @@ def test_v2_stream_route_rejects_unavailable_effort_before_persisting_user_turn(
     finally:
         app.dependency_overrides.clear()
         session.close()
+
+
+# =====================================================================
+# 9. Balanced AG-UI Progress Mapping & Error Cleanup Tests
+# =====================================================================
+
+
+def test_adapter_maps_all_eleven_progress_events_via_sdk():
+    asst_id = uuid4()
+    conv_id = uuid4()
+    adapter = AGUIProtocolAdapter(
+        run_id="run-bal",
+        thread_id=str(conv_id),
+        assistant_message_id=asst_id,
+        balanced=True,
+    )
+
+    events_in = [
+        ChatStreamEvent(
+            ChatStreamEventType.METADATA,
+            ChatStreamMetadata(conversation_id=conv_id, source_count=None),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.STEP_STARTED,
+            ChatStreamStep("planning"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_START,
+            ChatStreamReasoningLifecycle("span-1"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_START,
+            ChatStreamReasoningLifecycle("rmsg-1"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_CONTENT,
+            ChatStreamReasoningDelta("rmsg-1", "Searching with two focused queries."),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_END,
+            ChatStreamReasoningLifecycle("rmsg-1"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_END,
+            ChatStreamReasoningLifecycle("span-1"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.STEP_FINISHED,
+            ChatStreamStep("planning"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.STEP_STARTED,
+            ChatStreamStep("retrieving"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_START,
+            ChatStreamToolCallStart("tc-1", "search_sources"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_ARGS,
+            ChatStreamToolCallArgs("tc-1", '{"query":"alpha","limit":4}'),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_END,
+            ChatStreamToolCallEnd("tc-1"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_RESULT,
+            ChatStreamToolCallResult(
+                "tr-1",
+                "tc-1",
+                '{"status":"ok","matches":0,"documents":[]}',
+            ),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.STEP_FINISHED,
+            ChatStreamStep("retrieving"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.CITATIONS,
+            ChatStreamCitations(context=None),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.STEP_STARTED,
+            ChatStreamStep("synthesizing"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.TOKEN,
+            ChatStreamToken("No matching evidence was found."),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.STEP_FINISHED,
+            ChatStreamStep("synthesizing"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.COMPLETE,
+            ChatStreamComplete(
+                assistant_message=Message(
+                    id=asst_id,
+                    conversation_id=conv_id,
+                    role=MessageRole.ASSISTANT,
+                    content="No matching evidence was found.",
+                    sources=[],
+                ),
+                context=None,
+                model="test-model",
+                finish_reason="stop",
+                usage=LLMUsage(prompt_tokens=12, completion_tokens=6, total_tokens=18),
+            ),
+        ),
+    ]
+
+    decoded = [_decode_ag_ui_frame(f) for f in adapter.on_start()]
+    for event in events_in:
+        decoded.extend(_decode_ag_ui_frame(f) for f in adapter.on_event(event))
+
+    types = [e["type"] for e in decoded]
+    assert types == [
+        "RUN_STARTED",
+        "CUSTOM",  # metadata
+        "STEP_STARTED",
+        "REASONING_START",
+        "REASONING_MESSAGE_START",
+        "REASONING_MESSAGE_CONTENT",
+        "REASONING_MESSAGE_END",
+        "REASONING_END",
+        "STEP_FINISHED",
+        "STEP_STARTED",
+        "TOOL_CALL_START",
+        "TOOL_CALL_ARGS",
+        "TOOL_CALL_END",
+        "TOOL_CALL_RESULT",
+        "STEP_FINISHED",
+        "CUSTOM",  # citations
+        "STEP_STARTED",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+        "STEP_FINISHED",
+        "CUSTOM",  # sources.final
+        "TEXT_MESSAGE_END",
+        "RUN_FINISHED",
+    ]
+    assert all(not t.startswith("THINKING_") for t in types)
+
+    # Metadata omits sourceCount for Balanced knowledge turns
+    assert decoded[1]["name"] == "metadata"
+    assert decoded[1]["value"] == {
+        "conversationId": str(conv_id),
+        "effort": "balanced",
+    }
+    assert "sourceCount" not in decoded[1]["value"]
+
+    # Distinct IDs across reasoning span, reasoning message, tool result, assistant message
+    assert len({"span-1", "rmsg-1", "tr-1", str(asst_id)}) == 4
+    assert decoded[3]["messageId"] == "span-1"
+    assert decoded[4]["messageId"] == "rmsg-1"
+    assert decoded[4]["role"] == "reasoning"
+    assert decoded[10]["parentMessageId"] == str(asst_id)
+    assert decoded[13]["role"] == "tool"
+    assert decoded[13]["messageId"] == "tr-1"
+    assert decoded[13]["toolCallId"] == "tc-1"
+    assert decoded[15]["name"] == "citations"
+    assert decoded[15]["value"] == {"sources": []}
+
+
+def test_adapter_closes_open_reasoning_before_text_and_before_run_finished():
+    asst_id = uuid4()
+    adapter = AGUIProtocolAdapter(
+        run_id="run-close-reasoning",
+        thread_id="thread-1",
+        assistant_message_id=asst_id,
+        balanced=True,
+    )
+    adapter.on_start()
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_START, ChatStreamReasoningLifecycle("span-1")
+        )
+    )
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_START,
+            ChatStreamReasoningLifecycle("rmsg-1"),
+        )
+    )
+    frames = adapter.on_event(
+        ChatStreamEvent(ChatStreamEventType.TOKEN, ChatStreamToken("Answer"))
+    )
+    decoded = [_decode_ag_ui_frame(f) for f in frames]
+    assert [e["type"] for e in decoded] == [
+        "REASONING_MESSAGE_END",
+        "REASONING_END",
+        "TEXT_MESSAGE_START",
+        "TEXT_MESSAGE_CONTENT",
+    ]
+    assert decoded[0]["messageId"] == "rmsg-1"
+    assert decoded[1]["messageId"] == "span-1"
+
+    # Also test open reasoning arriving after text started is closed before RUN_FINISHED.
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_START, ChatStreamReasoningLifecycle("span-2")
+        )
+    )
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_START,
+            ChatStreamReasoningLifecycle("rmsg-2"),
+        )
+    )
+    complete_frames = adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.COMPLETE,
+            ChatStreamComplete(
+                assistant_message=Message(
+                    id=asst_id,
+                    conversation_id=uuid4(),
+                    role=MessageRole.ASSISTANT,
+                    content="Answer",
+                    sources=[],
+                ),
+                context=None,
+                model="test",
+                finish_reason="stop",
+                usage=None,
+            ),
+        )
+    )
+    complete_decoded = [_decode_ag_ui_frame(f) for f in complete_frames]
+    assert [e["type"] for e in complete_decoded] == [
+        "REASONING_MESSAGE_END",
+        "REASONING_END",
+        "CUSTOM",  # sources.final
+        "TEXT_MESSAGE_END",
+        "RUN_FINISHED",
+    ]
+
+
+def test_adapter_on_error_cleanup_order_for_all_open_structures():
+    asst_id = uuid4()
+    adapter = AGUIProtocolAdapter(
+        run_id="run-err",
+        thread_id="thread-err",
+        assistant_message_id=asst_id,
+        balanced=True,
+    )
+    adapter.on_start()
+
+    # Open nested steps
+    for step in ("planning", "retrieving", "synthesizing"):
+        adapter.on_event(
+            ChatStreamEvent(ChatStreamEventType.STEP_STARTED, ChatStreamStep(step))
+        )
+
+    # Settled tool call (must NOT appear in cleanup)
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_START,
+            ChatStreamToolCallStart("tc-settled", "search_sources"),
+        )
+    )
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_END, ChatStreamToolCallEnd("tc-settled")
+        )
+    )
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_RESULT,
+            ChatStreamToolCallResult(
+                "tr-settled",
+                "tc-settled",
+                '{"status":"ok","matches":1,"documents":["a"]}',
+            ),
+        )
+    )
+
+    # Tool waiting for result (past TOOL_CALL_END)
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_START,
+            ChatStreamToolCallStart("tc-pending", "search_sources"),
+        )
+    )
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_END, ChatStreamToolCallEnd("tc-pending")
+        )
+    )
+
+    # Tool still streaming args (before TOOL_CALL_END)
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_START,
+            ChatStreamToolCallStart("tc-args-open", "search_sources"),
+        )
+    )
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_ARGS,
+            ChatStreamToolCallArgs("tc-args-open", '{"query":"par'),
+        )
+    )
+
+    # Open two reasoning spans & two reasoning messages
+    for idx in (1, 2):
+        adapter.on_event(
+            ChatStreamEvent(
+                ChatStreamEventType.REASONING_START,
+                ChatStreamReasoningLifecycle(f"span-{idx}"),
+            )
+        )
+        adapter.on_event(
+            ChatStreamEvent(
+                ChatStreamEventType.REASONING_MESSAGE_START,
+                ChatStreamReasoningLifecycle(f"rmsg-{idx}"),
+            )
+        )
+
+    # Start assistant text manually (bypassing auto-close to exercise simultaneous error cleanup)
+    adapter._text_message_started = True
+
+    err_frames = adapter.on_error(code="TOTAL_TIMEOUT", message="Timed out")
+    decoded = [_decode_ag_ui_frame(f) for f in err_frames]
+
+    assert [
+        (
+            e["type"],
+            e.get("toolCallId")
+            or e.get("messageId")
+            or e.get("stepName")
+            or e.get("code"),
+        )
+        for e in decoded
+    ] == [
+        ("TOOL_CALL_END", "tc-args-open"),
+        ("TOOL_CALL_RESULT", "tc-pending"),
+        ("TOOL_CALL_RESULT", "tc-args-open"),
+        ("REASONING_MESSAGE_END", "rmsg-2"),
+        ("REASONING_MESSAGE_END", "rmsg-1"),
+        ("REASONING_END", "span-2"),
+        ("REASONING_END", "span-1"),
+        ("STEP_FINISHED", "synthesizing"),
+        ("STEP_FINISHED", "retrieving"),
+        ("STEP_FINISHED", "planning"),
+        ("TEXT_MESSAGE_END", str(asst_id)),
+        ("RUN_ERROR", "TOTAL_TIMEOUT"),
+    ]
+
+    pending_res, args_res = decoded[1], decoded[2]
+    assert pending_res["role"] == "tool"
+    assert args_res["role"] == "tool"
+    assert pending_res["content"] == '{"status":"error","code":"search_unavailable"}'
+    assert args_res["content"] == '{"status":"error","code":"search_unavailable"}'
+    assert pending_res["messageId"] != args_res["messageId"]
+    assert pending_res["messageId"] not in {"tc-pending", "tc-args-open", "tr-settled"}
+    assert args_res["messageId"] not in {"tc-pending", "tc-args-open", "tr-settled"}
+
+    # Terminal idempotency: no frames after RUN_ERROR
+    assert adapter.on_error(code="INTERNAL_ERROR", message="second") == []
+    assert (
+        adapter.on_event(
+            ChatStreamEvent(ChatStreamEventType.STEP_STARTED, ChatStreamStep("late"))
+        )
+        == []
+    )
+
+
+def test_adapter_error_mid_tool_args_and_after_tool_call_end_and_mid_summary():
+    # Case A: interrupted before TOOL_CALL_END
+    a = AGUIProtocolAdapter(
+        run_id="r-a", thread_id="t", assistant_message_id=uuid4(), balanced=True
+    )
+    a.on_start()
+    a.on_event(
+        ChatStreamEvent(ChatStreamEventType.STEP_STARTED, ChatStreamStep("retrieving"))
+    )
+    a.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_START,
+            ChatStreamToolCallStart("tc-a", "search_sources"),
+        )
+    )
+    a.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_ARGS,
+            ChatStreamToolCallArgs("tc-a", '{"q":"x'),
+        )
+    )
+    dec_a = [
+        _decode_ag_ui_frame(f)
+        for f in a.on_error(code="IDLE_TIMEOUT", message="stalled")
+    ]
+    assert [e["type"] for e in dec_a] == [
+        "TOOL_CALL_END",
+        "TOOL_CALL_RESULT",
+        "STEP_FINISHED",
+        "RUN_ERROR",
+    ]
+    assert dec_a[1]["toolCallId"] == "tc-a"
+    assert dec_a[1]["role"] == "tool"
+
+    # Case B: interrupted after TOOL_CALL_END before TOOL_CALL_RESULT
+    b = AGUIProtocolAdapter(
+        run_id="r-b", thread_id="t", assistant_message_id=uuid4(), balanced=True
+    )
+    b.on_start()
+    b.on_event(
+        ChatStreamEvent(ChatStreamEventType.STEP_STARTED, ChatStreamStep("retrieving"))
+    )
+    b.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_START,
+            ChatStreamToolCallStart("tc-b", "search_sources"),
+        )
+    )
+    b.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_END, ChatStreamToolCallEnd("tc-b")
+        )
+    )
+    dec_b = [
+        _decode_ag_ui_frame(f)
+        for f in b.on_error(code="PROVIDER_ERROR", message="boom")
+    ]
+    assert [e["type"] for e in dec_b] == [
+        "TOOL_CALL_RESULT",
+        "STEP_FINISHED",
+        "RUN_ERROR",
+    ]
+    assert dec_b[0]["toolCallId"] == "tc-b"
+    assert dec_b[0]["role"] == "tool"
+
+    # Case C: interrupted mid-reasoning summary
+    c = AGUIProtocolAdapter(
+        run_id="r-c", thread_id="t", assistant_message_id=uuid4(), balanced=True
+    )
+    c.on_start()
+    c.on_event(
+        ChatStreamEvent(ChatStreamEventType.STEP_STARTED, ChatStreamStep("planning"))
+    )
+    c.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_START, ChatStreamReasoningLifecycle("s-c")
+        )
+    )
+    c.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_START,
+            ChatStreamReasoningLifecycle("m-c"),
+        )
+    )
+    c.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_CONTENT,
+            ChatStreamReasoningDelta("m-c", "Thinking..."),
+        )
+    )
+    dec_c = [
+        _decode_ag_ui_frame(f)
+        for f in c.on_error(code="TOTAL_TIMEOUT", message="timeout")
+    ]
+    assert [e["type"] for e in dec_c] == [
+        "REASONING_MESSAGE_END",
+        "REASONING_END",
+        "STEP_FINISHED",
+        "RUN_ERROR",
+    ]
+
+
+def test_v1_mapper_rejects_balanced_metadata_and_all_progress_events():
+    with pytest.raises(ValueError, match="v1 metadata requires a source count"):
+        to_sse_event(
+            ChatStreamEvent(
+                ChatStreamEventType.METADATA,
+                ChatStreamMetadata(conversation_id=uuid4(), source_count=None),
+            )
+        )
+
+    progress_events = [
+        ChatStreamEvent(ChatStreamEventType.STEP_STARTED, ChatStreamStep("planning")),
+        ChatStreamEvent(ChatStreamEventType.STEP_FINISHED, ChatStreamStep("planning")),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_START, ChatStreamReasoningLifecycle("s")
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_START,
+            ChatStreamReasoningLifecycle("m"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_CONTENT,
+            ChatStreamReasoningDelta("m", "d"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_MESSAGE_END, ChatStreamReasoningLifecycle("m")
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.REASONING_END, ChatStreamReasoningLifecycle("s")
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_START,
+            ChatStreamToolCallStart("t", "search_sources"),
+        ),
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_ARGS, ChatStreamToolCallArgs("t", "{}")
+        ),
+        ChatStreamEvent(ChatStreamEventType.TOOL_CALL_END, ChatStreamToolCallEnd("t")),
+        ChatStreamEvent(
+            ChatStreamEventType.TOOL_CALL_RESULT,
+            ChatStreamToolCallResult("r", "t", "{}"),
+        ),
+    ]
+    assert len(progress_events) == 11
+    for event in progress_events:
+        with pytest.raises(ValueError, match="cannot be sent over v1"):
+            to_sse_event(event)
+
+
+def test_adapter_balanced_error_mid_answer_closes_text_message_end():
+    asst_id = uuid4()
+    adapter = AGUIProtocolAdapter(
+        run_id="run-mid-answer",
+        thread_id="thread-mid-answer",
+        assistant_message_id=asst_id,
+        balanced=True,
+    )
+    adapter.on_start()
+    adapter.on_event(
+        ChatStreamEvent(
+            ChatStreamEventType.STEP_STARTED, ChatStreamStep("synthesizing")
+        )
+    )
+    adapter.on_event(
+        ChatStreamEvent(ChatStreamEventType.TOKEN, ChatStreamToken("Partial"))
+    )
+    decoded = [
+        _decode_ag_ui_frame(f)
+        for f in adapter.on_error(code="FINALIZATION_TIMEOUT", message="save timed out")
+    ]
+    assert [e["type"] for e in decoded] == [
+        "STEP_FINISHED",
+        "TEXT_MESSAGE_END",
+        "RUN_ERROR",
+    ]
+    assert decoded[1]["messageId"] == str(asst_id)
+    assert decoded[2]["code"] == "FINALIZATION_TIMEOUT"

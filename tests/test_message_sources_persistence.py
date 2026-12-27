@@ -669,6 +669,7 @@ def test_balanced_stream_persists_only_transcript_and_canonical_sources(
     from app.modules.chat.events import ChatStreamComplete, ChatStreamEventType
 
     monkeypatch.setattr(settings, "balanced_enabled", True)
+    monkeypatch.setattr(settings, "balanced_max_hops", 0)
 
     user, _, _, conversation, doc, chunks = _create_test_hierarchy(db_session)
     user_id, conversation_id = user.id, conversation.id

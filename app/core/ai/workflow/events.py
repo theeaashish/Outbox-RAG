@@ -10,7 +10,7 @@ class Step(TypedDict):
     """Lifecycle marker emitted when a workflow step starts or finishes."""
 
     kind: Literal["step_started", "step_finished"]
-    step_name: Literal["planning", "retrieving", "synthesizing"]
+    step_name: Literal["planning", "retrieving", "refining", "synthesizing"]
 
 
 class ThoughtSummary(TypedDict):

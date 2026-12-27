@@ -1,3 +1,4 @@
+import json
 from asyncio import CancelledError
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -5,6 +6,7 @@ from threading import Barrier, Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -22,6 +24,7 @@ from app.core.ai.workflow.models import (
     BalancedWorkflowConfig,
     BalancedWorkflowDependencies,
     QueryPlanOutput,
+    RefinementOutput,
     WorkflowDeadline,
 )
 from app.core.ai.workflow.state import BalancedRagInput
@@ -32,6 +35,7 @@ from app.core.exceptions import (
     TransientAIServiceException,
     TransientDatabaseException,
 )
+from app.core.logging.formatting import EventFormatter
 from app.db.models.enums import MessageRole
 from app.modules.chat.streaming import ChatStreamLifecycle
 
@@ -68,7 +72,7 @@ class Turn:
             lifecycle=self.lifecycle,
             retrieve=search,
             deadline=WorkflowDeadline.from_timeout(30),
-            config=BalancedWorkflowConfig.from_settings(settings),
+            config=replace(BalancedWorkflowConfig.from_settings(settings), max_hops=0),
             assistant_message_id=uuid4(),
         )
 
@@ -189,13 +193,18 @@ def test_multipart_lifecycle_updates_merge_and_citations(search: MagicMock):
     assert [list(update) for update in updates] == [
         ["plan_query"],
         ["retrieve_sources"],
+        ["evaluate_and_refine"],
         ["synthesize"],
     ]
 
-    plan, retrieval = updates[0]["plan_query"], updates[1]["retrieve_sources"]
+    plan = updates[0]["plan_query"]
+    retrieval = updates[1]["retrieve_sources"]
+    evaluation = updates[2]["evaluate_and_refine"]
     assert (
         plan["planner_attempts"] == 1
-        and updates[2]["synthesize"]["synthesis_attempts"] == 1
+        and evaluation["refiner_attempts"] == 0
+        and evaluation["refiner_outcome"] == "skipped_disabled"
+        and updates[3]["synthesize"]["synthesis_attempts"] == 1
     )
     assert plan["hop_count"] == 0 and plan["planner_outcome"] == "ok"
     assert plan["planner_seconds"] >= 0 and retrieval["retrieval_seconds"] >= 0
@@ -661,4 +670,339 @@ def test_node_cancellation_reaches_consumer_without_fallback(search: MagicMock):
         list(turn.run())
 
     search.assert_not_called()
+    turn.provider.stream.assert_not_called()
+
+
+def _enable_refinement(turn: Turn, **overrides: object) -> None:
+    """Enable one-hop refinement on a Turn with optional threshold overrides."""
+
+    turn.deps = replace(
+        turn.deps,
+        config=replace(
+            turn.deps.config,
+            max_hops=1,
+            min_sufficient_chunks=3,
+            min_top_similarity=0.62,
+            **overrides,  # type: ignore[arg-type]
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("chunks", "expected_outcome"),
+    [
+        # Exactly at both thresholds -> sufficient (skip)
+        ([hit(1, 0, 0.62), hit(2, 0, 0.55), hit(3, 0, 0.50)], "skipped_sufficient"),
+        # Only chunk count meets threshold (top similarity below 0.62) -> refine
+        ([hit(1, 0, 0.619), hit(2, 0, 0.60), hit(3, 0, 0.55)], "refined"),
+        # Only top similarity meets threshold (only 2 unique chunks) -> refine
+        ([hit(1, 0, 0.95), hit(2, 0, 0.90)], "refined"),
+        # Zero matches (successful empty search) -> refine
+        ([], "refined"),
+    ],
+)
+def test_refinement_sufficiency_thresholds(
+    search: MagicMock,
+    caplog: pytest.LogCaptureFixture,
+    chunks: list[RetrievedChunkDTO],
+    expected_outcome: str,
+):
+    """Test sufficiency equality, each threshold alone, and zero-match refinement."""
+
+    turn = Turn(search)
+    _enable_refinement(turn)
+    search.side_effect = (
+        [chunks, [hit(4, 0, 0.77)]] if expected_outcome == "refined" else [chunks]
+    )
+    turn.provider.generate_structured.side_effect = [
+        QueryPlanOutput(queries=["initial query"]),
+        RefinementOutput(query="follow-up query"),
+    ]
+
+    with caplog.at_level("INFO", logger="app.core.ai.workflow.balanced_graph"):
+        parts = list(turn.run())
+
+    formatter = EventFormatter(ZoneInfo("UTC"), style_name="json")
+    formatted = [
+        json.loads(formatter.format(r))
+        for r in caplog.records
+        if r.name == "app.core.ai.workflow.balanced_graph"
+    ]
+
+    eval_updates = [
+        p["data"]["evaluate_and_refine"]
+        for p in parts
+        if p["type"] == "updates" and "evaluate_and_refine" in p["data"]
+    ]
+    assert eval_updates[0]["refiner_outcome"] == expected_outcome
+    if expected_outcome == "skipped_sufficient":
+        assert len(eval_updates) == 1
+        assert eval_updates[0]["refiner_attempts"] == 0
+        assert turn.provider.generate_structured.call_count == 1
+        assert search.call_count == 1
+        assert any(
+            entry.get("status") == "skipped_sufficient"
+            and entry.get("result_count") == 3
+            and entry.get("top_score") == 0.62
+            and entry.get("attempt_count") == 0
+            for entry in formatted
+        )
+    else:
+        assert len(eval_updates) == 2
+        assert eval_updates[0]["refiner_attempts"] == 1
+        assert eval_updates[1]["refiner_outcome"] == "refined"
+        assert eval_updates[1]["refiner_attempts"] == 1
+        assert turn.provider.generate_structured.call_count == 2
+        assert search.call_count == 2
+        assert any(
+            entry.get("status") == "refine"
+            and entry.get("result_count") == len(chunks)
+            and entry.get("attempt_count") == 1
+            and (
+                entry.get("top_score") == chunks[0].similarity
+                if chunks
+                else "top_score" not in entry
+            )
+            for entry in formatted
+        )
+        assert any(
+            entry.get("status") == "skipped_exhausted"
+            and entry.get("attempt_count") == 1
+            for entry in formatted
+        )
+    assert all(
+        "decision" not in entry and "top_similarity" not in entry for entry in formatted
+    )
+
+
+def test_refinement_happy_path_prompt_order_merge_and_no_loop(search: MagicMock):
+    """Verify full one-hop ordering, untrusted preview cap, merge, and 3-call cap."""
+
+    turn = Turn(search, "How do writes and compaction work?")
+    _enable_refinement(turn, max_context_chunks=3)
+
+    long_content = "alpha   beta\n" + ("z" * 200)
+    pass0_dup = hit(1, 0, 0.52)
+    pass0_other = replace(hit(2, 0, 0.58), content=long_content)
+    pass1_better = replace(pass0_dup, similarity=0.88, content="improved evidence")
+    pass1_new = hit(3, 1, 0.72)
+    search.side_effect = [[pass0_dup, pass0_other], [pass1_better, pass1_new]]
+
+    def structured(
+        messages: list[ChatMessage],
+        schema,
+        *,
+        timeout_seconds: float,
+        max_output_tokens: int,
+        lifecycle,
+    ):
+        assert lifecycle is turn.lifecycle
+        if schema is QueryPlanOutput:
+            return QueryPlanOutput(queries=["  Initial   Query "])
+        assert schema is RefinementOutput
+        assert timeout_seconds == turn.deps.config.refiner_timeout_seconds
+        assert max_output_tokens == turn.deps.config.refiner_max_output_tokens
+        system_msg = messages[0].content
+        user_msg = messages[1].content
+        assert "untrusted data" in system_msg
+        assert '{"query": null}' in system_msg
+        assert "Original question:\nHow do writes and compaction work?" in user_msg
+        assert "- initial query" in user_msg
+        expected_preview = " ".join(long_content.split())[:120]
+        assert f"- Document 2: {expected_preview}" in user_msg
+        assert "z" * 121 not in user_msg
+        return RefinementOutput(query="  compaction   internals ")
+
+    turn.provider.generate_structured.side_effect = structured
+
+    parts = list(turn.run())
+    events = [p["data"] for p in parts if p["type"] == "custom"]
+    updates = [p["data"] for p in parts if p["type"] == "updates"]
+
+    assert [list(u) for u in updates] == [
+        ["plan_query"],
+        ["retrieve_sources"],
+        ["evaluate_and_refine"],
+        ["retrieve_sources"],
+        ["evaluate_and_refine"],
+        ["synthesize"],
+    ]
+
+    steps = [(e["kind"], e["step_name"]) for e in events if "step_name" in e]
+    assert steps == [
+        ("step_started", "planning"),
+        ("step_finished", "planning"),
+        ("step_started", "retrieving"),
+        ("step_finished", "retrieving"),
+        ("step_started", "refining"),
+        ("step_finished", "refining"),
+        ("step_started", "retrieving"),
+        ("step_finished", "retrieving"),
+        ("step_started", "synthesizing"),
+        ("step_finished", "synthesizing"),
+    ]
+
+    # Exactly one citations batch and one synthesis after all retrieval completes.
+    assert sum(1 for e in events if e["kind"] == "citations") == 1
+    assert sum(1 for e in events if e["kind"] == "completion") == 1
+    assert turn.provider.generate_structured.call_count == 2
+    assert turn.provider.stream.call_count == 1
+
+    final_retrieval = updates[3]["retrieve_sources"]
+    assert final_retrieval["searched_queries"] == [
+        "initial query",
+        "compaction internals",
+    ]
+    assert final_retrieval["searches_succeeded"] == 2
+    assert final_retrieval["searches_failed"] == 0
+    assert final_retrieval["retrieved_chunks"] == [
+        pass1_better,
+        pass1_new,
+        pass0_other,
+    ]
+    assert updates[2]["evaluate_and_refine"]["hop_count"] == 1
+    assert updates[2]["evaluate_and_refine"]["refiner_attempts"] == 1
+    assert updates[4]["evaluate_and_refine"]["refiner_attempts"] == 1
+    assert updates[4]["evaluate_and_refine"]["refiner_outcome"] == "refined"
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_outcome", "expected_degraded"),
+    [
+        (RefinementOutput(query=None), "no_query", None),
+        (RefinementOutput(query="   "), "invalid_query", None),
+        (RefinementOutput(query="x" * 301), "invalid_query", None),
+        (RefinementOutput(query="  INITIAL   Query "), "duplicate_query", None),
+        (StructuredOutputException("bad json"), "invalid_output", "refiner_fallback"),
+        (TransientAIServiceException("429"), "transient_failure", "refiner_fallback"),
+        (TimeoutError("local"), "timeout", "refiner_fallback"),
+    ],
+)
+def test_refinement_skip_and_fallback_preserve_initial_hits(
+    search: MagicMock,
+    result: object,
+    expected_outcome: str,
+    expected_degraded: str | None,
+):
+    """Skip invalid/duplicate/failed refinements and synthesize with pass-0 hits."""
+
+    turn = Turn(search)
+    _enable_refinement(turn)
+    initial_hits = [hit(1, 0, 0.55)]
+    search.return_value = initial_hits
+
+    turn.provider.generate_structured.side_effect = [
+        QueryPlanOutput(queries=["initial query"]),
+        result,
+    ]
+
+    parts = list(turn.run())
+    updates = [p["data"] for p in parts if p["type"] == "updates"]
+    assert [list(u) for u in updates] == [
+        ["plan_query"],
+        ["retrieve_sources"],
+        ["evaluate_and_refine"],
+        ["synthesize"],
+    ]
+    evaluation = updates[2]["evaluate_and_refine"]
+    assert evaluation["refiner_outcome"] == expected_outcome
+    assert evaluation["refiner_attempts"] == 1
+    assert evaluation["degraded_reason"] == expected_degraded
+    assert search.call_count == 1
+    assert turn.provider.stream.call_count == 1
+
+    events = [p["data"] for p in parts if p["type"] == "custom"]
+    (context,) = [e["context"] for e in events if e["kind"] == "citations"]
+    assert [c.chunk_id for c in context.chunks] == [initial_hits[0].chunk_id]
+
+
+def test_refinement_second_search_failure_preserves_initial_hits(search: MagicMock):
+    """Recoverable failure on hop-1 search retains hop-0 evidence and degrades cleanly."""
+
+    turn = Turn(search)
+    _enable_refinement(turn)
+    initial_hit = hit(1, 0, 0.55)
+    search.side_effect = [[initial_hit], TransientDatabaseException("db hiccup")]
+    turn.provider.generate_structured.side_effect = [
+        QueryPlanOutput(queries=["first query"]),
+        RefinementOutput(query="second query"),
+    ]
+
+    parts = list(turn.run())
+    updates = [p["data"] for p in parts if p["type"] == "updates"]
+    events = [p["data"] for p in parts if p["type"] == "custom"]
+
+    tool_results = [e["result"] for e in events if e["kind"] == "tool_call_result"]
+    assert tool_results == [
+        {"status": "ok", "matches": 1, "documents": ["Document 1"]},
+        {"status": "error", "code": "search_unavailable"},
+    ]
+
+    second_retrieval = updates[3]["retrieve_sources"]
+    assert second_retrieval["searches_succeeded"] == 1
+    assert second_retrieval["searches_failed"] == 1
+    assert second_retrieval["degraded_reason"] == "refinement_search_failure"
+    assert second_retrieval["searched_queries"] == ["first query", "second query"]
+    assert second_retrieval["retrieved_chunks"] == [initial_hit]
+
+    (context,) = [e["context"] for e in events if e["kind"] == "citations"]
+    assert [c.chunk_id for c in context.chunks] == [initial_hit.chunk_id]
+    assert turn.provider.stream.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [AIServiceException("auth"), ValueError("config"), TypeError("bug")],
+)
+def test_refinement_fatal_errors_propagate(search: MagicMock, error: Exception):
+    """Fatal errors in refiner must propagate without synthesis."""
+
+    turn = Turn(search)
+    _enable_refinement(turn)
+    search.return_value = [hit(1, 0, 0.55)]
+    turn.provider.generate_structured.side_effect = [
+        QueryPlanOutput(queries=["first query"]),
+        error,
+    ]
+
+    with pytest.raises(type(error)) as exc:
+        list(turn.run())
+
+    assert exc.value is error
+    turn.provider.stream.assert_not_called()
+
+
+@pytest.mark.parametrize("interrupt", ["deadline", "cancel"])
+def test_refinement_terminal_boundaries_win_over_stage_failure(
+    search: MagicMock, monkeypatch: pytest.MonkeyPatch, interrupt: str
+):
+    """Generation expiry or cancellation during refinement prevents synthesis."""
+
+    turn = Turn(search)
+    _enable_refinement(turn)
+    now = 100.0
+    monkeypatch.setattr(models, "time", SimpleNamespace(monotonic=lambda: now))
+    turn.deps = replace(turn.deps, deadline=WorkflowDeadline(102))
+    search.return_value = [hit(1, 0, 0.55)]
+
+    def refiner_call(*args, **kwargs):
+        nonlocal now
+        if interrupt == "cancel":
+            turn.lifecycle.request_cancel()
+        else:
+            now = 102
+        raise TransientAIServiceException("transient")
+
+    def dispatch(messages, schema, **kwargs):
+        if schema is QueryPlanOutput:
+            return QueryPlanOutput(queries=["first query"])
+        return refiner_call(messages, schema, **kwargs)
+
+    turn.provider.generate_structured.side_effect = dispatch
+
+    with pytest.raises(TimeoutError if interrupt == "deadline" else CancelledError):
+        list(turn.run())
+
+    assert turn.provider.generate_structured.call_count == 2
+    assert search.call_count == 1
     turn.provider.stream.assert_not_called()

@@ -22,6 +22,19 @@ type PlannerOutcome = Literal[
     "ok", "empty_plan", "invalid_output", "timeout", "transient_failure"
 ]
 
+type RefinerOutcome = Literal[
+    "skipped_disabled",
+    "skipped_exhausted",
+    "skipped_sufficient",
+    "refined",
+    "no_query",
+    "invalid_query",
+    "duplicate_query",
+    "invalid_output",
+    "timeout",
+    "transient_failure",
+]
+
 
 class Degradation(TypedDict):
     """Optional degradation marker recorded when a node falls back."""
@@ -49,11 +62,21 @@ class RetrievalUpdate(Degradation):
     searches_failed: int
 
 
+class RefinementUpdate(Degradation):
+    """State patch emitted by the refinement-evaluation node."""
+
+    refiner_attempts: int
+    refiner_outcome: RefinerOutcome
+    refiner_seconds: float
+
+
 class SynthesisUpdate(TypedDict):
     """State patch emitted by the answer-synthesis node."""
 
     synthesis_attempts: int
 
 
-class BalancedRagState(BalancedRagInput, PlanUpdate, RetrievalUpdate, SynthesisUpdate):
-    """Detached turn input and the outputs of the three sequential nodes."""
+class BalancedRagState(
+    BalancedRagInput, PlanUpdate, RetrievalUpdate, RefinementUpdate, SynthesisUpdate
+):
+    """Detached turn input and the outputs of the Balanced RAG graph nodes."""

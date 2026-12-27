@@ -963,6 +963,7 @@ def test_standalone_graph_counts_transport_attempts_and_filters_answer(
     embedder.embed_query.return_value = [1.0]
 
     inputs, deps = graph_turn(transport, embedder)
+    deps = replace(deps, config=replace(deps.config, max_hops=0))
     parts = list(run_balanced_graph(build_balanced_graph(), inputs, deps))
 
     assert len(transport.requests) == 2
@@ -1018,3 +1019,148 @@ def test_inflight_planning_releases_transport_on_cancel_or_generation_expiry(
 
     assert len(transport.requests) == 1
     embedder.embed_query.assert_not_called()
+
+
+@pytest.mark.parametrize("refinement_fails", [False, True])
+def test_one_hop_refinement_transport_attempts(
+    transport: ProviderTransport,
+    monkeypatch: pytest.MonkeyPatch,
+    refinement_fails: bool,
+) -> None:
+    """Count exact HTTP attempts across planner, refiner, and synthesis for both vendors."""
+
+    from app.core.ai.retrieval.models import ChunkProvenance, RetrievedChunkDTO
+
+    body = TrackedBody(
+        iter(
+            [
+                transport.sse(),
+                transport.sse(content="Refined answer", finish="stop"),
+                transport.sse(usage=True),
+            ]
+        )
+    )
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        attempt = len(transport.requests)
+        if attempt == 1:
+            return transport.complete('{"queries":["initial topic"]}')
+        if attempt == 2:
+            if refinement_fails:
+                return httpx.Response(
+                    503, json={"error": {"code": 503, "message": "transient outage"}}
+                )
+            return transport.complete('{"query":"follow-up topic"}')
+        return httpx.Response(200, stream=body)
+
+    transport.handler = respond
+
+    chunk_id = uuid4()
+    doc_id = uuid4()
+    pass0_dto = RetrievedChunkDTO(
+        chunk_id=chunk_id,
+        document_id=doc_id,
+        document_title="Guide",
+        chunk_index=0,
+        content="Partial evidence from pass zero.",
+        provenance=ChunkProvenance((0,), 1, 1),
+        similarity=0.55,
+    )
+    read = MagicMock(return_value=[pass0_dto])
+    monkeypatch.setattr(detached, "run_bounded_read", read)
+
+    embedder = MagicMock(spec=EmbeddingGenerator)
+    embedder.embed_query.return_value = [1.0]
+
+    inputs, deps = graph_turn(transport, embedder)
+    deps = replace(deps, config=replace(deps.config, max_hops=1))
+    parts = list(run_balanced_graph(build_balanced_graph(), inputs, deps))
+
+    # Exactly 3 provider HTTP attempts in both cases (no retries on failed refinement).
+    assert len(transport.requests) == 3
+    refiner_req = transport.requests[1]
+    assert (
+        refiner_req.extensions["timeout"]["read"] == deps.config.refiner_timeout_seconds
+    )
+    refiner_payload = json.loads(refiner_req.content)
+    refiner_max_tokens = (
+        refiner_payload["generationConfig"]["maxOutputTokens"]
+        if transport.vendor == "gemini"
+        else refiner_payload["max_completion_tokens"]
+    )
+    assert refiner_max_tokens == deps.config.refiner_max_output_tokens
+
+    expected_searches = 1 if refinement_fails else 2
+    assert embedder.embed_query.call_count == expected_searches
+    assert read.call_count == expected_searches
+    assert body.closes == 1
+
+    events = [part["data"] for part in parts if part["type"] == "custom"]
+    assert [e["delta"] for e in events if e["kind"] == "answer_delta"] == [
+        "Refined answer"
+    ]
+    assert [e["completion"] for e in events if e["kind"] == "completion"] == [
+        LLMStreamCompletion(transport.model, "stop", LLMUsage(8, 6, 14))
+    ]
+    (context,) = [e["context"] for e in events if e["kind"] == "citations"]
+    assert [c.chunk_id for c in context.chunks] == [chunk_id]
+
+
+def test_one_hop_refinement_failed_second_search_preserves_initial_hits(
+    transport: ProviderTransport, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A transient second search keeps pass-0 hits and stays within 3 HTTP attempts."""
+
+    from app.core.ai.retrieval.models import ChunkProvenance, RetrievedChunkDTO
+
+    body = TrackedBody(
+        iter(
+            [
+                transport.sse(),
+                transport.sse(content="Fallback answer", finish="stop"),
+                transport.sse(usage=True),
+            ]
+        )
+    )
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        attempt = len(transport.requests)
+        if attempt == 1:
+            return transport.complete('{"queries":["initial topic"]}')
+        if attempt == 2:
+            return transport.complete('{"query":"second topic"}')
+        return httpx.Response(200, stream=body)
+
+    transport.handler = respond
+    pass0_dto = RetrievedChunkDTO(
+        chunk_id=uuid4(),
+        document_id=uuid4(),
+        document_title="Guide",
+        chunk_index=0,
+        content="Pass zero evidence.",
+        provenance=ChunkProvenance((0,), 1, 1),
+        similarity=0.55,
+    )
+    read = MagicMock(
+        side_effect=[[pass0_dto], TransientAIServiceException("search down")]
+    )
+    monkeypatch.setattr(detached, "run_bounded_read", read)
+
+    embedder = MagicMock(spec=EmbeddingGenerator)
+    embedder.embed_query.return_value = [1.0]
+
+    inputs, deps = graph_turn(transport, embedder)
+    deps = replace(deps, config=replace(deps.config, max_hops=1))
+    parts = list(run_balanced_graph(build_balanced_graph(), inputs, deps))
+
+    assert len(transport.requests) == 3
+    assert embedder.embed_query.call_count == 2
+    assert read.call_count == 2
+    events = [part["data"] for part in parts if part["type"] == "custom"]
+    tool_results = [e["result"] for e in events if e["kind"] == "tool_call_result"]
+    assert tool_results == [
+        {"status": "ok", "matches": 1, "documents": ["Guide"]},
+        {"status": "error", "code": "search_unavailable"},
+    ]
+    (context,) = [e["context"] for e in events if e["kind"] == "citations"]
+    assert [c.chunk_id for c in context.chunks] == [pass0_dto.chunk_id]

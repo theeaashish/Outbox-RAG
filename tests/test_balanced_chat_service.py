@@ -33,6 +33,7 @@ def service(monkeypatch: pytest.MonkeyPatch):
     """Build a ChatService wired with mocked provider, retrieval, and persistence."""
 
     monkeypatch.setattr(settings, "balanced_enabled", True)
+    monkeypatch.setattr(settings, "balanced_max_hops", 0)
 
     messages = MagicMock()
     messages.list_recent_by_conversation.return_value = [
@@ -349,4 +350,99 @@ def test_idle_deadline_expires_as_graph_closes(service, monkeypatch):
 
     assert list(stream) == []
     assert stream.snapshot.cancel_reason == ChatStreamCancelReason.IDLE_TIMEOUT
+    service._finalize_assistant_turn.assert_not_called()
+
+
+@pytest.mark.parametrize("stage", ["embedding", "retrieval_sql", "refinement"])
+def test_cancellation_during_embedding_retrieval_and_refiner(
+    service, monkeypatch, stage
+):
+    """Verify disconnect/cancel mid-embedding, mid-SQL, or mid-refiner halts I/O."""
+
+    from app.core.ai.embeddings.base import EmbeddingGenerator
+    from app.core.ai.retrieval.models import ChunkProvenance, RetrievedChunkDTO
+    from app.core.ai.workflow.models import RefinementOutput
+    from app.modules.retrieval import detached
+
+    monkeypatch.setattr(settings, "balanced_max_hops", 1)
+    monkeypatch.setattr(settings, "balanced_min_sufficient_chunks", 3)
+    monkeypatch.setattr(settings, "balanced_min_top_similarity", 0.62)
+
+    stream = service.stream_prepared_turn(prepared=prepare(service))
+    embedder = MagicMock(spec=EmbeddingGenerator)
+    search_similar = MagicMock(return_value=[])
+    monkeypatch.setattr(
+        detached.DocumentChunkRepository, "search_similar", search_similar
+    )
+
+    refinement_retriever: MagicMock | None = None
+    if stage == "embedding":
+
+        def cancel_embed(query: str, *, timeout_seconds: float | None = None):
+            stream.lifecycle.request_cancel()
+            return [0.1] * 4
+
+        embedder.embed_query.side_effect = cancel_embed
+        service._workflow_retriever = detached.build_retriever(embedder)
+    elif stage == "retrieval_sql":
+        embedder.embed_query.return_value = [0.1] * 4
+
+        def cancel_sql(**kwargs):
+            stream.lifecycle.request_cancel()
+            return []
+
+        search_similar.side_effect = cancel_sql
+
+        def run_read_inline(callback, **kwargs):
+            return callback(MagicMock())
+
+        monkeypatch.setattr(detached, "run_bounded_read", run_read_inline)
+        service._workflow_retriever = detached.build_retriever(embedder)
+    else:
+        one_hit = RetrievedChunkDTO(
+            chunk_id=uuid4(),
+            document_id=uuid4(),
+            document_title="Doc",
+            chunk_index=0,
+            content="Partial evidence.",
+            provenance=ChunkProvenance(),
+            similarity=0.55,
+        )
+        embedder.embed_query.return_value = [0.1] * 4
+        refinement_retriever = MagicMock(return_value=[one_hit])
+        service._workflow_retriever = refinement_retriever
+
+        def structured(messages, schema, **kwargs):
+            if schema is RefinementOutput:
+                stream.lifecycle.request_cancel()
+                return RefinementOutput(query="second query")
+            return QueryPlanOutput(queries=["one"])
+
+        service._llm_provider.generate_structured.side_effect = structured
+
+    events = list(stream)
+    types = [e.type for e in events]
+
+    assert types.count(EventType.TOOL_CALL_RESULT) == (
+        1 if stage == "refinement" else 0
+    )
+    assert EventType.CITATIONS not in types
+    assert EventType.TOKEN not in types
+    if stage == "embedding":
+        embedder.embed_query.assert_called_once()
+        search_similar.assert_not_called()
+        assert service._llm_provider.generate_structured.call_count == 1
+    elif stage == "retrieval_sql":
+        embedder.embed_query.assert_called_once()
+        search_similar.assert_called_once()
+        assert service._llm_provider.generate_structured.call_count == 1
+    else:
+        assert refinement_retriever is not None
+        assert refinement_retriever.call_count == 1
+        assert service._llm_provider.generate_structured.call_count == 2
+        assert ChatStreamStep("refining") not in [
+            e.payload for e in events if e.type == EventType.STEP_FINISHED
+        ]
+
+    service._llm_provider.stream.assert_not_called()
     service._finalize_assistant_turn.assert_not_called()

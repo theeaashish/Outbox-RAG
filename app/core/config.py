@@ -222,7 +222,7 @@ class Settings(BaseSettings):
     # balanced rag workflow
     balanced_enabled: bool = Field(default=False)
     # Hop semantics: 0 = initial retrieval, 1 = one optional refinement retry
-    balanced_max_hops: int = Field(default=0, ge=0, le=1)
+    balanced_max_hops: int = Field(default=1, ge=0, le=1)
     balanced_max_planned_queries: int = Field(default=2, ge=1, le=2)
     balanced_per_query_limit: int = Field(default=4, ge=1, le=10)
     balanced_max_context_chunks: int = Field(default=8, ge=1, le=20)

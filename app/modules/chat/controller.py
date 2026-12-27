@@ -12,6 +12,7 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.concurrency import run_in_threadpool
 
 from app.core.ai.llm.registry import LLMProviderRegistry
+from app.core.ai.workflow.models import ChatEffort
 from app.core.config import settings
 from app.core.exceptions import (
     AIServiceException,
@@ -474,6 +475,7 @@ class ChatController:
         request: Request,
         client_run_id: str | None = None,
         model: str | None = None,
+        effort: ChatEffort = ChatEffort.FAST,
     ) -> EventSourceResponse:
         """Prepare a turn, then expose its provider output as AG-UI SSE frames."""
 
@@ -483,6 +485,7 @@ class ChatController:
             conversation_id=conversation_id,
             content=content,
             model=model,
+            effort=effort,
         )
         stream = self._chat_service.stream_prepared_turn(prepared=prepared)
         run_id = client_run_id or str(uuid4())
@@ -490,6 +493,7 @@ class ChatController:
             run_id=run_id,
             thread_id=str(conversation_id),
             assistant_message_id=prepared.assistant_message_id,
+            balanced=prepared.uses_graph,
         )
 
         return EventSourceResponse(
