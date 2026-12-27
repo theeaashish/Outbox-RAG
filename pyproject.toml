@@ -1,7 +1,7 @@
 [project]
 name = "basic-rag"
 version = "0.1.0"
-description = "Add your description here"
+description = "Production-grade, multi-tenant RAG backend built with FastAPI, PostgreSQL (pgvector), Celery, Redis, and Gemini using a transactional outbox pattern."
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
