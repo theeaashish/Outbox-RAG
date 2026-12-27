@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 from collections.abc import AsyncIterator, Sequence
-from typing import Any, Protocol, TypeVar, cast
+from time import monotonic
+from typing import Any, Protocol, TypeVar
 from uuid import UUID, uuid4
 
 from fastapi import Request
@@ -17,9 +17,11 @@ from app.core.exceptions import (
     AIServiceException,
     CitationValidationException,
     DatabaseException,
+    FinalizationTimeout,
     ResourceNotFoundException,
 )
 from app.core.logging.context import current_trace
+from app.db.bounded_finalization import CLEANUP_SECONDS
 from app.modules.chat import mapper
 from app.modules.chat.protocol.adapter import AGUIProtocolAdapter
 from app.modules.chat.schemas import (
@@ -32,20 +34,22 @@ from app.modules.chat.service import (
     ChatService,
     ChatStreamEvent,
     ChatStreamEventType,
-    ChatStreamToken,
 )
-from app.modules.chat.streaming import ChatStreamCancelReason
+from app.modules.chat.streaming import (
+    ChatStreamCancelReason,
+    ChatStreamState,
+    GenerationWatchdog,
+)
 
 logger = logging.getLogger(__name__)
 
-_STREAM_END = object()
 _T_co = TypeVar("_T_co", covariant=True)
 
 
-def _next_stream_event(stream: ChatEventStream) -> ChatStreamEvent | object:
+def _next_stream_event(stream: ChatEventStream) -> ChatStreamEvent | None:
     """Advance a synchronous stream without leaking StopIteration across await."""
 
-    return next(stream, _STREAM_END)
+    return next(stream, None)
 
 
 class StreamSink(Protocol[_T_co]):
@@ -71,207 +75,295 @@ class V1ProtocolSink:
         return [mapper.to_sse_error(code=code, message=message)]
 
 
+class _StreamTimeout(Exception):
+    """Internal timeout carrying the public error code and message."""
+
+    def __init__(self, reason: ChatStreamCancelReason) -> None:
+        """Build a timeout exception for the given cancellation reason."""
+
+        self.code = reason.name
+        self.message = {
+            ChatStreamCancelReason.TOTAL_TIMEOUT: "Assistant response exceeded the generation time limit",
+            ChatStreamCancelReason.TTFT_TIMEOUT: "Assistant response timed out waiting for the first token",
+            ChatStreamCancelReason.IDLE_TIMEOUT: "Assistant response stalled while generating",
+        }[reason]
+
+
+class _UnexpectedStreamEnd(Exception):
+    """Raised when the stream ends without a terminal completion or cancel."""
+
+
+class _StreamReader:
+    """Own the one pending synchronous read across generation and persistence."""
+
+    def __init__(self, stream: ChatEventStream) -> None:
+        """Initialize watchdog tracking and completion notification for one stream."""
+
+        self.stream = stream
+        self.pending: asyncio.Task[ChatStreamEvent | None] | None = None
+        self.completion: asyncio.Future[None] | None = None
+
+        if isinstance(stream, ChatEventStream) and stream.lifecycle.balanced:
+            loop = asyncio.get_running_loop()
+            completed: asyncio.Future[None] = loop.create_future()
+            self.completion = completed
+
+            def notify_completion() -> None:
+                """Wake the event loop when Balanced provider completion wins."""
+
+                loop.call_soon_threadsafe(completed.set_result, None)
+
+            self.watchdog = stream.lifecycle.start_generation(notify_completion)
+        else:
+            self.watchdog = GenerationWatchdog.start()
+
+    def _pending_read(self) -> asyncio.Task[ChatStreamEvent | None]:
+        """Return the single in-flight read task, starting one if none exists."""
+
+        if self.pending is None:
+            self.pending = asyncio.create_task(
+                run_in_threadpool(_next_stream_event, self.stream)
+            )
+
+        return self.pending
+
+    async def _read_finalization(self, deadline: float) -> ChatStreamEvent | None:
+        """Await the pending read under the shared absolute finalization deadline."""
+
+        remaining = deadline - monotonic()
+
+        if remaining <= 0:
+            raise FinalizationTimeout
+
+        try:
+            return await asyncio.wait_for(
+                asyncio.shield(self._pending_read()), remaining
+            )
+        except TimeoutError as exc:
+            raise FinalizationTimeout from exc
+
+    async def _read_generation(self) -> ChatStreamEvent | None:
+        """Wait for the next generation event, completion signal, or deadline."""
+
+        remaining = self.watchdog.deadline - monotonic()
+
+        if remaining > 0:
+            read = self._pending_read()
+
+            # asyncio.wait leaves the read running when the deadline or completion wins.
+            waiting: set[asyncio.Future[Any]] = {read}
+
+            if self.completion is not None:
+                waiting.add(self.completion)
+
+            done, _ = await asyncio.wait(
+                waiting, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+
+            if read in done:
+                return read.result()
+
+            if self.completion is not None and self.completion in done:
+                deadline = self.stream.snapshot.finalization_deadline
+                assert deadline is not None
+
+                return await self._read_finalization(deadline)
+
+        # Both a pre-expired deadline and a timed-out read race with completion.
+        reason = self.watchdog.reason
+
+        if self.stream.request_cancel(reason):
+            raise _StreamTimeout(reason)
+
+        snapshot = self.stream.snapshot
+
+        if snapshot.state == ChatStreamState.FAILED:
+            if self.pending is not None and self.pending.done():
+                return self.pending.result()
+
+            raise RuntimeError("Stream failed before completion")
+
+        if snapshot.state == ChatStreamState.CANCELLED:
+            return None
+
+        if self.completion is not None:
+            if snapshot.finalization_deadline is None:
+                raise RuntimeError(
+                    "Completed Balanced turn has no finalization deadline"
+                )
+
+            return await self._read_finalization(snapshot.finalization_deadline)
+
+        # Fast has always allowed a completed provider to finish persisting.
+        return await self._pending_read()
+
+    async def next_event(self) -> ChatStreamEvent | None:
+        """Return the next stream event using generation or finalization bounds."""
+
+        snapshot = self.stream.snapshot
+
+        if self.completion is not None and snapshot.finalization_deadline is not None:
+            event = await self._read_finalization(snapshot.finalization_deadline)
+        else:
+            event = await self._read_generation()
+
+        self.pending = None
+
+        if self.completion is not None:
+            snapshot = self.stream.snapshot
+
+            if snapshot.state == ChatStreamState.CANCELLED:
+                if snapshot.cancel_reason is not None and snapshot.cancel_reason in (
+                    ChatStreamCancelReason.TOTAL_TIMEOUT,
+                    ChatStreamCancelReason.TTFT_TIMEOUT,
+                    ChatStreamCancelReason.IDLE_TIMEOUT,
+                ):
+                    raise _StreamTimeout(snapshot.cancel_reason)
+
+                return None
+
+            if snapshot.budget is not None:
+                snapshot.budget.remaining()
+
+            if snapshot.watchdog is not None:
+                self.watchdog = snapshot.watchdog
+
+        elif event and event.type == ChatStreamEventType.TOKEN and event.is_progress:
+            self.watchdog = self.watchdog.after_progress(monotonic())
+
+        return event
+
+    async def observe_commit(self) -> None:
+        """Wait only for the original read if it is committing when time runs out."""
+
+        budget = self.stream.snapshot.budget
+
+        if budget and budget.committing.is_set() and self.pending:
+            remaining = budget.settlement_deadline - monotonic()
+
+            if remaining > 0:
+                await asyncio.wait({self.pending}, timeout=remaining)
+
+    async def close(self) -> None:
+        """Cancel the stream and wait for cleanup within the shared allowance."""
+
+        # close() can wait for the generator lock while the worker finishes I/O.
+        self.stream.request_cancel(ChatStreamCancelReason.CLIENT_DISCONNECT)
+        closing = asyncio.create_task(run_in_threadpool(self.stream.close))
+        tasks: list[asyncio.Task[Any]] = [closing]
+
+        if self.pending is not None:
+            tasks.append(self.pending)
+
+        for task in tasks:
+            task.add_done_callback(_consume_task_exception)
+
+        allowance = CLEANUP_SECONDS
+
+        if self.completion is not None and (budget := self.stream.snapshot.budget):
+            allowance = min(
+                allowance, max(0.0, budget.settlement_deadline - monotonic())
+            )
+
+        await asyncio.wait(tasks, timeout=allowance)
+
+
+def _consume_task_exception(task: asyncio.Task[Any]) -> None:
+    """Retrieve exceptions from abandoned tasks to suppress event-loop warnings."""
+
+    if not task.cancelled():
+        task.exception()
+
+
+def _stream_error(exc: Exception, stream: ChatEventStream) -> tuple[str, str]:
+    """Map one terminal failure to a safe client-facing code and message."""
+
+    if isinstance(exc, _UnexpectedStreamEnd):
+        return "INTERNAL_ERROR", "Streaming ended before completion"
+
+    if isinstance(exc, _StreamTimeout):
+        return exc.code, exc.message
+
+    if isinstance(exc, FinalizationTimeout):
+        return exc.code, exc.message
+
+    if isinstance(exc, ResourceNotFoundException):
+        return "conversation_not_found", "Conversation not found"
+
+    if isinstance(exc, DatabaseException):
+        return "PERSISTENCE_ERROR", "Failed to save assistant response"
+
+    if isinstance(exc, AIServiceException):
+        if (
+            exc.code == "OUTPUT_LIMIT"
+            or stream.snapshot.cancel_reason == ChatStreamCancelReason.OUTPUT_LIMIT
+        ):
+            return "OUTPUT_LIMIT", "Assistant response exceeded the output limit"
+
+        if isinstance(exc, CitationValidationException):
+            return "VALIDATION_ERROR", "Assistant response failed citation validation"
+
+        return "PROVIDER_ERROR", "Assistant generation failed"
+
+    return "INTERNAL_ERROR", "Internal streaming error"
+
+
 async def _stream_loop[T](
     stream: ChatEventStream,
     request: Request,
     sink: StreamSink[T],
 ) -> AsyncIterator[T]:
-    loop = asyncio.get_running_loop()
-    generation_start = loop.time()
-    total_deadline = generation_start + settings.chat_stream_total_timeout_seconds
-    ttft_deadline = generation_start + settings.chat_stream_first_token_timeout_seconds
+    """Drive a chat event stream with disconnect checks, watchdogs, and cleanup."""
 
-    first_token_received = False
-    last_token_time: float | None = None
-    terminal_emitted = False
-    pending_task: asyncio.Task[Any] | None = None
-
-    def _consume_task_exception(task: asyncio.Task[Any]) -> None:
-        if not task.cancelled():
-            task.exception()
-
-    def report_error(*, code: str, message: str) -> Sequence[T]:
-        """Record a stream error on the active trace, log it, and emit sink events."""
-
-        trace = current_trace.get()
-
-        if trace:
-            trace.stream_error = code
-
-        logger.error(
-            "Chat stream failed", extra={"error_code": code}, exc_info=sys.exception()
-        )
-
-        return sink.on_error(code=code, message=message)
+    reader = _StreamReader(stream)
 
     try:
         for item in sink.on_start():
             yield item
 
-        while True:
-            if await request.is_disconnected():
-                if trace := current_trace.get():
-                    trace.stream_error = "disconnect"
-                stream.request_cancel(ChatStreamCancelReason.CLIENT_DISCONNECT)
-                return
+        while not await request.is_disconnected():
+            event = await reader.next_event()
 
-            now = loop.time()
-
-            if not first_token_received:
-                token_deadline = ttft_deadline
-            else:
-                assert last_token_time is not None
-                token_deadline = (
-                    last_token_time + settings.chat_stream_idle_timeout_seconds
-                )
-
-            active_deadline = min(total_deadline, token_deadline)
-            remaining_timeout = active_deadline - now
-
-            if total_deadline <= token_deadline:
-                timeout_reason = ChatStreamCancelReason.TOTAL_TIMEOUT
-                timeout_code = "TOTAL_TIMEOUT"
-                timeout_message = (
-                    "Assistant response exceeded the generation time limit"
-                )
-            elif not first_token_received:
-                timeout_reason = ChatStreamCancelReason.TTFT_TIMEOUT
-                timeout_code = "TTFT_TIMEOUT"
-                timeout_message = (
-                    "Assistant response timed out waiting for the first token"
-                )
-            else:
-                timeout_reason = ChatStreamCancelReason.IDLE_TIMEOUT
-                timeout_code = "IDLE_TIMEOUT"
-                timeout_message = "Assistant response stalled while generating"
-
-            if remaining_timeout <= 0:
-                cancelled = stream.request_cancel(timeout_reason)
-                if cancelled and not terminal_emitted:
-                    terminal_emitted = True
-                    for item in report_error(
-                        code=timeout_code,
-                        message=timeout_message,
-                    ):
-                        yield item
-                return
-
-            pending_task = asyncio.create_task(
-                run_in_threadpool(_next_stream_event, stream)
-            )
-            pending_task.add_done_callback(_consume_task_exception)
-            try:
-                event = await asyncio.wait_for(
-                    asyncio.shield(pending_task),
-                    timeout=remaining_timeout,
-                )
-            except TimeoutError:
-                cancelled = stream.request_cancel(timeout_reason)
-                if cancelled:
-                    if not terminal_emitted:
-                        terminal_emitted = True
-                        for item in report_error(
-                            code=timeout_code,
-                            message=timeout_message,
-                        ):
-                            yield item
+            if event is None:
+                if (
+                    stream.snapshot.cancel_reason
+                    == ChatStreamCancelReason.CLIENT_DISCONNECT
+                ):
                     return
-                event = await pending_task
 
-            if event is _STREAM_END:
-                if not terminal_emitted:
-                    terminal_emitted = True
-                    for item in report_error(
-                        code="INTERNAL_ERROR",
-                        message="Streaming ended before completion",
-                    ):
-                        yield item
+                raise _UnexpectedStreamEnd
+
+            if reader.completion is not None and await request.is_disconnected():
+                break
+
+            for item in sink.on_event(event):
+                yield item
+
+            if event.type == ChatStreamEventType.COMPLETE:
                 return
 
-            domain_event = cast(ChatStreamEvent, event)
-            if (
-                domain_event.type == ChatStreamEventType.TOKEN
-                and isinstance(domain_event.payload, ChatStreamToken)
-                and domain_event.payload.delta
-            ):
-                first_token_received = True
-                last_token_time = loop.time()
+        if trace := current_trace.get():
+            trace.stream_error = "disconnect"
 
-            for item in sink.on_event(domain_event):
-                yield item
+    except Exception as exc:
+        if isinstance(exc, FinalizationTimeout):
+            await reader.observe_commit()
 
-            if domain_event.type == ChatStreamEventType.COMPLETE:
-                terminal_emitted = True
-                return
-    except asyncio.CancelledError:
-        stream.request_cancel(ChatStreamCancelReason.CLIENT_DISCONNECT)
-        raise
-    except ResourceNotFoundException:
-        if not terminal_emitted:
-            terminal_emitted = True
-            for item in report_error(
-                code="conversation_not_found",
-                message="Conversation not found",
-            ):
-                yield item
-    except DatabaseException:
-        if not terminal_emitted:
-            terminal_emitted = True
-            for item in report_error(
-                code="PERSISTENCE_ERROR",
-                message="Failed to save assistant response",
-            ):
-                yield item
-    except AIServiceException as exc:
-        if not terminal_emitted:
-            terminal_emitted = True
-            if (
-                exc.code == "OUTPUT_LIMIT"
-                or stream.snapshot.cancel_reason == ChatStreamCancelReason.OUTPUT_LIMIT
-            ):
-                for item in report_error(
-                    code="OUTPUT_LIMIT",
-                    message="Assistant response exceeded the output limit",
-                ):
-                    yield item
-            elif isinstance(exc, CitationValidationException):
-                for item in report_error(
-                    code="VALIDATION_ERROR",
-                    message="Assistant response failed citation validation",
-                ):
-                    yield item
-            else:
-                for item in report_error(
-                    code="PROVIDER_ERROR",
-                    message="Assistant generation failed",
-                ):
-                    yield item
-    except Exception:  # noqa: BLE001
-        if not terminal_emitted:
-            terminal_emitted = True
-            for item in report_error(
-                code="INTERNAL_ERROR",
-                message="Internal streaming error",
-            ):
-                yield item
+        if reader.completion is not None and await request.is_disconnected():
+            return
+
+        code, message = _stream_error(exc, stream)
+
+        if trace := current_trace.get():
+            trace.stream_error = code
+
+        logger.exception("Chat stream failed", extra={"error_code": code})
+
+        for item in sink.on_error(code=code, message=message):
+            yield item
+
     finally:
-        await run_in_threadpool(stream.close)
-        if pending_task is not None and not pending_task.done():
-            try:
-                await asyncio.wait_for(asyncio.shield(pending_task), timeout=1.0)
-            except (TimeoutError, asyncio.CancelledError):
-                pass
-            except Exception:
-                logger.debug(
-                    "Unexpected error during stream task cleanup",
-                    exc_info=True,
-                )
-        if (
-            pending_task is not None
-            and pending_task.done()
-            and not pending_task.cancelled()
-        ):
-            pending_task.exception()
+        await reader.close()
 
 
 class ChatController:

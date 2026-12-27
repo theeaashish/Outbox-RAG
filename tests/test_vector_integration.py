@@ -14,7 +14,7 @@ from app.core.ai.workflow.models import BalancedWorkflowConfig, WorkflowDeadline
 from app.core.config import settings
 from app.core.constants import EMBEDDING_DIMENSION, MAX_RETRIEVAL_LIMIT
 from app.core.exceptions import ValidationException
-from app.db.bounded_read import _read_engine
+from app.db.async_pool import async_engine
 from app.db.database import engine
 from app.db.models import Document, DocumentChunk, KnowledgeBase, Project, User
 from app.db.models.enums import DocumentStatus
@@ -170,7 +170,7 @@ def test_detached_search_preserves_evidence_and_closes_each_session(
 
     active_connections: set[object] = set()
     connection_events: list[str] = []
-    sync_engine = _read_engine.sync_engine
+    sync_engine = async_engine.sync_engine
 
     def checked_out(connection: object, _record: object, _proxy: object) -> None:
         active_connections.add(connection)

@@ -27,8 +27,10 @@ from app.dependencies.repositories import (
     get_message_repository,
 )
 from app.dependencies.retrieval import RetrievalServiceDep
+from app.dependencies.services import EmbeddingGeneratorDep
 from app.modules.chat.controller import ChatController
 from app.modules.chat.service import ChatService
+from app.modules.retrieval.detached import build_retriever
 from app.repositories.conversation import ConversationRepository
 from app.repositories.message import MessageRepository
 
@@ -83,6 +85,7 @@ def get_chat_service(
     conversation_repository: ConversationRepositoryDep,
     message_repository: MessageRepositoryDep,
     retrieval_service: RetrievalServiceDep,
+    embedding_generator: EmbeddingGeneratorDep,
     context_assembler: ContextAssemblerDep,
     prompt_builder: PromptBuilderDep,
     conversational_prompt_builder: ConversationalPromptBuilderDep,
@@ -98,6 +101,7 @@ def get_chat_service(
         conversation_repository=conversation_repository,
         message_repository=message_repository,
         retrieval_service=retrieval_service,
+        workflow_retriever=build_retriever(embedding_generator),
         context_assembler=context_assembler,
         prompt_builder=prompt_builder,
         conversational_prompt_builder=conversational_prompt_builder,

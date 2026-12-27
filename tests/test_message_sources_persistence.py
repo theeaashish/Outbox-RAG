@@ -656,3 +656,194 @@ def test_reingest_document_sets_chunks_to_null_and_preserves_sources(
         with Session(engine) as cleanup:
             cleanup.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": user.id})
             cleanup.commit()
+
+
+def test_balanced_stream_persists_only_transcript_and_canonical_sources(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify Balanced streaming persists transcript messages, title, and sources."""
+
+    from app.core.ai.retrieval.models import ChunkProvenance, RetrievedChunkDTO
+    from app.core.ai.workflow.models import ChatEffort, QueryPlanOutput
+    from app.core.config import settings
+    from app.modules.chat.events import ChatStreamComplete, ChatStreamEventType
+
+    monkeypatch.setattr(settings, "balanced_enabled", True)
+
+    user, _, _, conversation, doc, chunks = _create_test_hierarchy(db_session)
+    user_id, conversation_id = user.id, conversation.id
+
+    try:
+        service = _build_chat_service(db_session, chunks=chunks, doc=doc)
+        evidence = [
+            RetrievedChunkDTO(
+                chunk.id,
+                doc.id,
+                doc.title,
+                chunk.chunk_index,
+                chunk.content,
+                ChunkProvenance(),
+                0.9 - 0.1 * chunk.chunk_index,
+            )
+            for chunk in chunks
+        ]
+
+        provider = MagicMock(spec=LLMProvider)
+        provider.generate_structured.return_value = QueryPlanOutput(
+            queries=["database"]
+        )
+        provider.stream.return_value.__next__.side_effect = [
+            LLMStreamDelta("Postgres [1]"),
+            LLMStreamCompletion("test", "stop", None),
+        ]
+
+        title = MagicMock()
+        title.generate.return_value = "Database storage"
+
+        monkeypatch.setattr(service, "_llm_provider", provider)
+        monkeypatch.setattr(service, "_title_generator", title)
+        monkeypatch.setattr(service, "_title_generation_enabled", True)
+        monkeypatch.setattr(
+            service, "_workflow_retriever", MagicMock(return_value=evidence)
+        )
+
+        turn = service.prepare_turn(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            content="Where is data stored?",
+            effort=ChatEffort.BALANCED,
+        )
+
+        assert not db_session.in_transaction()
+
+        events = list(service.stream_prepared_turn(prepared=turn))
+        kinds = [event.type for event in events]
+
+        assert kinds.index(ChatStreamEventType.CITATIONS) < kinds.index(
+            ChatStreamEventType.CONVERSATION_TITLE
+        )
+
+        result = events[-1].payload
+
+        assert isinstance(result, ChatStreamComplete)
+        assert [s.is_cited for s in result.assistant_message.sources] == [True, False]
+        assert [s.document_chunk_id for s in result.assistant_message.sources] == [
+            hit.chunk_id for hit in evidence
+        ]
+
+        with Session(engine) as verify:
+            messages = verify.scalars(
+                select(Message)
+                .where(Message.conversation_id == conversation_id)
+                .order_by(Message.created_at)
+            ).all()
+
+            assert [m.content for m in messages] == [turn.user_content, "Postgres [1]"]
+            assert (
+                verify.scalar(
+                    select(Conversation.title).where(Conversation.id == conversation_id)
+                )
+                == "Database storage"
+            )
+    finally:
+        with Session(engine) as cleanup:
+            cleanup.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": user_id})
+            cleanup.commit()
+
+
+@pytest.mark.parametrize("stage", ["before_commit", "lost_acknowledgement", "reload"])
+def test_balanced_timeout_preserves_atomic_history(db_session, monkeypatch, stage):
+    """Verify finalization timeouts preserve atomic message and source history."""
+
+    from time import monotonic
+
+    from sqlalchemy.ext.asyncio import AsyncConnection
+
+    from app.core.exceptions import FinalizationTimeout
+    from app.db import bounded_finalization
+    from app.db.bounded_finalization import FinalizationBudget
+
+    user, _, _, conversation, doc, chunks = _create_test_hierarchy(db_session)
+    user_id, conversation_id = user.id, conversation.id
+
+    try:
+        service = _build_chat_service(db_session, chunks=chunks, doc=doc)
+        turn = service.prepare_turn(
+            user_id=user_id,
+            conversation_id=conversation_id,
+            content="How is data stored?",
+        )
+
+        now = monotonic()
+        budget = FinalizationBudget(now + 2)
+        monkeypatch.setattr(bounded_finalization, "monotonic", lambda: now)
+
+        original_commit = AsyncConnection.commit
+        attempts = 0
+
+        async def commit(connection):
+            """Simulate lost ack or expiry right after commit."""
+
+            nonlocal attempts, now
+            attempts += 1
+            await original_commit(connection)
+
+            if stage == "lost_acknowledgement":
+                raise ConnectionError("lost acknowledgement")
+
+            now = budget.deadline
+
+        monkeypatch.setattr(AsyncConnection, "commit", commit)
+
+        if stage == "before_commit":
+            original_flush = Session.flush
+
+            def flush(session, *args, **kwargs):
+                """Advance the fake clock to expiry once sources are flushed."""
+
+                nonlocal now
+                writing_sources = any(
+                    isinstance(row, MessageSource) for row in session.new
+                )
+                original_flush(session, *args, **kwargs)
+
+                if writing_sources:
+                    now = budget.deadline
+
+            monkeypatch.setattr(Session, "flush", flush)
+
+        with pytest.raises(FinalizationTimeout):
+            service._finalize_assistant_turn(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                assistant_content="Answer [1]",
+                message_id=turn.assistant_message_id,
+                context=turn.context,
+                cited_citations={1},
+                budget=budget,
+            )
+
+        with Session(engine) as verify:
+            message = MessageRepository(db=verify).get_by_id_with_sources(
+                turn.assistant_message_id
+            )
+
+            assert verify.get(Message, turn.user_message_id) is not None
+
+            if stage == "before_commit":
+                assert attempts == 0 and message is None
+                assert (
+                    verify.scalar(
+                        select(MessageSource).where(
+                            MessageSource.message_id == turn.assistant_message_id
+                        )
+                    )
+                    is None
+                )
+            else:
+                assert attempts == 1 and message is not None
+                assert [source.is_cited for source in message.sources] == [True, False]
+    finally:
+        with Session(engine) as cleanup:
+            cleanup.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": user_id})
+            cleanup.commit()

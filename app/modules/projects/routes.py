@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Query, Response, status
@@ -8,6 +9,7 @@ from app.dependencies.auth import CurrentUser
 from app.dependencies.controllers import ProjectControllerDep
 from app.modules.projects.schemas import (
     ProjectCreateRequest,
+    ProjectDocumentSummary,
     ProjectListResponse,
     ProjectResponse,
     ProjectUpdateRequest,
@@ -33,6 +35,15 @@ def list_projects(
     offset: int = Query(0, ge=0),
 ) -> ProjectListResponse:
     return controller.list_projects(user_id=current_user.id, limit=limit, offset=offset)
+
+
+@router.get("/document-summary", response_model=ProjectDocumentSummary)
+def project_document_summary(
+    controller: ProjectControllerDep,
+    current_user: CurrentUser,
+    project_ids: Annotated[list[UUID], Query(min_length=1, max_length=8)],
+) -> ProjectDocumentSummary:
+    return controller.document_summary(user_id=current_user.id, project_ids=project_ids)
 
 
 @router.get("/{project_id}", response_model=ProjectResponse)

@@ -14,7 +14,7 @@ from app.core.exceptions import (
     ValidationException,
 )
 from app.core.logging.context import trace_headers
-from app.db.models import KnowledgeBase, OutboxEvent, Project
+from app.db.models import Document, KnowledgeBase, OutboxEvent, Project
 from app.db.models.enums import OutboxEventType
 from app.modules.projects.schemas import (
     PROJECT_DESCRIPTION_MAX_LENGTH,
@@ -214,4 +214,11 @@ class ProjectService:
             raise
         logger.info(
             "Project deleted", extra={"phase": "success", "project_id": str(project_id)}
+        )
+
+    def document_summary(
+        self, *, user_id: UUID, project_ids: list[UUID]
+    ) -> tuple[dict[UUID, int], Sequence[Document]]:
+        return self._project_repository.document_summary(
+            user_id=user_id, project_ids=project_ids
         )

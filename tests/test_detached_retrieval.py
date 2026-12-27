@@ -19,7 +19,7 @@ from app.core.ai.workflow import models
 from app.core.ai.workflow.models import BalancedWorkflowConfig, WorkflowDeadline
 from app.core.config import settings
 from app.core.exceptions import TransientDatabaseException
-from app.db import bounded_read
+from app.db import async_pool, bounded_read
 from app.modules.chat.streaming import ChatStreamCancelReason, ChatStreamLifecycle
 from app.modules.retrieval import detached
 
@@ -119,7 +119,7 @@ def test_bounded_read_limits_postgres_statements_and_recovers(
     with pytest.raises(TransientDatabaseException):
         bounded_read.run_bounded_read(slow_read, deadline=started + 0.4)
     assert monotonic() - started < 1.5
-    pool = bounded_read._read_engine.pool
+    pool = async_pool.async_engine.pool
     assert isinstance(pool, QueuePool)
     assert pool.checkedout() == 0
     assert (
@@ -132,9 +132,9 @@ def test_bounded_read_limits_postgres_statements_and_recovers(
 
 def test_bounded_read_caps_pool_checkout(monkeypatch: pytest.MonkeyPatch):
     test_engine = create_async_engine(
-        bounded_read._read_engine.url, pool_size=1, max_overflow=0, pool_timeout=5
+        async_pool.async_engine.url, pool_size=1, max_overflow=0, pool_timeout=5
     )
-    monkeypatch.setattr(bounded_read, "_read_engine", test_engine)
+    monkeypatch.setattr(async_pool, "async_engine", test_engine)
 
     async def occupy_connection(*, task_status: TaskStatus[AsyncEvent]) -> None:
         async with test_engine.connect():
@@ -142,7 +142,7 @@ def test_bounded_read_caps_pool_checkout(monkeypatch: pytest.MonkeyPatch):
             task_status.started(release)
             await release.wait()
 
-    portal = bounded_read._read_portal()
+    portal = async_pool.database_portal()
     holder, release = portal.start_task(occupy_connection)
     read = MagicMock()
     try:
@@ -175,7 +175,7 @@ def test_bounded_read_interrupts_stalled_database_handshake(
             f"postgresql+psycopg://user@127.0.0.1:{server.server_address[1]}/db",
             poolclass=NullPool,
         )
-        monkeypatch.setattr(bounded_read, "_read_engine", test_engine)
+        monkeypatch.setattr(async_pool, "async_engine", test_engine)
         read = MagicMock()
         try:
             started = monotonic()
@@ -188,7 +188,7 @@ def test_bounded_read_interrupts_stalled_database_handshake(
             release.set()
             server.shutdown()
             thread.join()
-            bounded_read._read_portal().call(test_engine.dispose)
+            async_pool.database_portal().call(test_engine.dispose)
 
 
 def test_cancel_after_checkout_skips_vector_query(monkeypatch: pytest.MonkeyPatch):
@@ -219,7 +219,7 @@ def test_cancel_after_checkout_skips_vector_query(monkeypatch: pytest.MonkeyPatc
 def test_cancel_during_checkout_skips_statement_setup():
     """Ensure cancellation during connection checkout skips statement timeout SQL."""
     lifecycle = ChatStreamLifecycle()
-    engine = bounded_read._read_engine.sync_engine
+    engine = async_pool.async_engine.sync_engine
     statements = MagicMock()
 
     def cancel_on_checkout(*args):

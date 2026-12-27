@@ -1,9 +1,15 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from threading import Lock
+from time import monotonic
+
+from app.core.ai.workflow.models import WorkflowDeadline
+from app.core.config import settings
+from app.db.bounded_finalization import FinalizationBudget
 
 logger = logging.getLogger(__name__)
 
@@ -45,11 +51,72 @@ class ChatStreamCancelReason(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
+class GenerationWatchdog:
+    """Progress can move the idle deadline, never the generation deadline."""
+
+    started_at: float
+    generation: WorkflowDeadline
+    progress_deadline: float
+    waiting_for_first: bool
+
+    @classmethod
+    def start(cls) -> GenerationWatchdog:
+        """Start generation and first-progress watchdogs from the current clock."""
+
+        now = monotonic()
+
+        return cls(
+            now,
+            WorkflowDeadline.from_timeout(
+                settings.chat_stream_total_timeout_seconds, now=now
+            ),
+            now + settings.chat_stream_first_token_timeout_seconds,
+            True,
+        )
+
+    def after_progress(self, now: float) -> GenerationWatchdog:
+        """Advance the idle progress deadline while keeping the total deadline fixed."""
+
+        return GenerationWatchdog(
+            self.started_at,
+            self.generation,
+            now + settings.chat_stream_idle_timeout_seconds,
+            False,
+        )
+
+    @property
+    def deadline(self) -> float:
+        """Return whichever expires first: total generation or active progress."""
+
+        return min(self.generation.generation_deadline, self.progress_deadline)
+
+    @property
+    def reason(self) -> ChatStreamCancelReason:
+        """Return the cancel reason corresponding to the earliest active deadline."""
+
+        if self.generation.generation_deadline <= self.progress_deadline:
+            return ChatStreamCancelReason.TOTAL_TIMEOUT
+
+        if self.waiting_for_first:
+            return ChatStreamCancelReason.TTFT_TIMEOUT
+
+        return ChatStreamCancelReason.IDLE_TIMEOUT
+
+
+@dataclass(frozen=True, slots=True)
 class ChatStreamSnapshot:
     """Immutable view of the current streaming lifecycle."""
 
     state: ChatStreamState
     cancel_reason: ChatStreamCancelReason | None
+    watchdog: GenerationWatchdog | None = None
+    budget: FinalizationBudget | None = None
+
+    @property
+    def finalization_deadline(self) -> float | None:
+        """Return the recorded finalization deadline once completion has won."""
+
+        return self.budget.deadline if self.budget else None
 
 
 class ChatStreamLifecycle:
@@ -61,14 +128,48 @@ class ChatStreamLifecycle:
     cancellation and provider completion.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, balanced: bool = False) -> None:
+        """Initialize lifecycle state for either a direct or Balanced chat stream."""
+
+        self.balanced = balanced
+        self._watchdog: GenerationWatchdog | None = None
+        self._budget: FinalizationBudget | None = None
+        self._notify_completion: Callable[[], None] | None = None
         self._lock = Lock()
         self._state = ChatStreamState.STREAMING
         self._cancel_reason: ChatStreamCancelReason | None = None
         self._provider_stream: object | None = None
 
+    def start_generation(
+        self, notify_completion: Callable[[], None] | None = None
+    ) -> GenerationWatchdog:
+        """Start once at SSE entry, or on first iteration for internal callers."""
+
+        with self._lock:
+            if self._watchdog is None:
+                self._watchdog = GenerationWatchdog.start()
+
+            if notify_completion is not None:
+                self._notify_completion = notify_completion
+
+            return self._watchdog
+
+    def record_progress(self) -> None:
+        """Extend the idle watchdog when meaningful progress arrives before expiry."""
+
+        with self._lock:
+            now = monotonic()
+
+            if (
+                self._state is ChatStreamState.STREAMING
+                and self._watchdog
+                and now < self._watchdog.deadline
+            ):
+                self._watchdog = self._watchdog.after_progress(now)
+
     def register_provider_stream(self, provider_stream: object) -> None:
         """Register the underlying LLM provider stream to enable early socket closure."""
+
         with self._lock:
             if self._state is ChatStreamState.STREAMING:
                 self._provider_stream = provider_stream
@@ -81,9 +182,11 @@ class ChatStreamLifecycle:
 
     def close_provider_stream(self) -> None:
         """Close the registered provider stream to unblock any pending socket reads."""
+
         with self._lock:
             provider_stream = self._provider_stream
             self._provider_stream = None
+
         _safe_close_provider_stream(provider_stream)
 
     @property
@@ -94,6 +197,8 @@ class ChatStreamLifecycle:
             return ChatStreamSnapshot(
                 state=self._state,
                 cancel_reason=self._cancel_reason,
+                watchdog=self._watchdog,
+                budget=self._budget,
             )
 
     def accepts_provider_output(self) -> bool:
@@ -105,7 +210,17 @@ class ChatStreamLifecycle:
         """
 
         with self._lock:
-            return self._state is ChatStreamState.STREAMING
+            if self._state is not ChatStreamState.STREAMING:
+                return False
+
+            watchdog = self._watchdog
+
+            if watchdog is None or monotonic() < watchdog.deadline:
+                return True
+
+        self.request_cancel(watchdog.reason)
+
+        return False
 
     def request_cancel(
         self, reason: ChatStreamCancelReason = ChatStreamCancelReason.CLIENT_DISCONNECT
@@ -127,6 +242,7 @@ class ChatStreamLifecycle:
             self._provider_stream = None
 
         _safe_close_provider_stream(provider_stream)
+
         return True
 
     def accept_provider_completion(self) -> bool:
@@ -141,8 +257,29 @@ class ChatStreamLifecycle:
             if self._state is not ChatStreamState.STREAMING:
                 return False
 
+            if self.balanced:
+                if self._watchdog is None:
+                    raise RuntimeError("Balanced generation has not started")
+
+                now = monotonic()
+
+                if now >= self._watchdog.deadline:
+                    self._state = ChatStreamState.CANCELLED
+                    self._cancel_reason = self._watchdog.reason
+                    return False
+
+                self._budget = FinalizationBudget(
+                    now + settings.balanced_finalization_timeout_seconds
+                )
+
             self._state = ChatStreamState.PROVIDER_COMPLETE
-            return True
+            notify = self._notify_completion
+
+        # Wake the controller even if the current read is still persisting the answer.
+        if notify is not None:
+            notify()
+
+        return True
 
     def begin_validation(self) -> None:
         """Transition from accepted provider completion into validation."""

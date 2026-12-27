@@ -36,8 +36,15 @@ def to_run_finished(
     )
 
 
-def to_metadata_event(*, conversation_id: str, source_count: int) -> CustomEvent:
+def to_metadata_event(*, conversation_id: str, source_count: int | None) -> CustomEvent:
     """Create CUSTOM metadata event."""
+
+    if source_count is None:
+        return CustomEvent(
+            name="metadata",
+            value={"conversationId": conversation_id, "effort": "balanced"},
+        )
+
     return CustomEvent(
         name="metadata",
         value={

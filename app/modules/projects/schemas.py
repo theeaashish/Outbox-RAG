@@ -5,6 +5,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.modules.document.schemas import DocumentResponse
+
 PROJECT_NAME_MAX_LENGTH = 60
 PROJECT_DESCRIPTION_MAX_LENGTH = 280
 
@@ -38,3 +40,8 @@ class ProjectResponse(BaseModel):
 
 class ProjectListResponse(BaseModel):
     results: list[ProjectResponse]
+
+
+class ProjectDocumentSummary(BaseModel):
+    counts: dict[UUID, int]
+    recent: list[DocumentResponse]

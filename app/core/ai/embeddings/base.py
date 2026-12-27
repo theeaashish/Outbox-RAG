@@ -1,7 +1,49 @@
 from __future__ import annotations
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
+from typing import Any
+
+from app.core.constants import EMBEDDING_DIMENSION
+from app.core.exceptions import AIServiceException
+
+
+def validate_embedding_vector(embedding: Any) -> list[float]:
+    """Validate embedding vector structure, dimension, and numeric finiteness.
+
+    Treats missing, non-numeric, wrong-dimension, or non-finite values
+    as permanent contract violations.
+    """
+    if (
+        embedding is None
+        or not isinstance(embedding, Sequence)
+        or isinstance(embedding, (str, bytes))
+    ):
+        raise AIServiceException(
+            "Provider returned malformed non-sequence embedding vector"
+        )
+
+    if len(embedding) != EMBEDDING_DIMENSION:
+        raise AIServiceException(
+            f"Embedding dimension mismatch: expected {EMBEDDING_DIMENSION}, "
+            f"got {len(embedding)}"
+        )
+
+    validated: list[float] = []
+    for val in embedding:
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise AIServiceException(
+                f"Embedding vector contains non-numeric value: {val!r}"
+            )
+        fval = float(val)
+        if not math.isfinite(fval):
+            raise AIServiceException(
+                f"Embedding vector contains non-finite value: {fval}"
+            )
+        validated.append(fval)
+
+    return validated
 
 
 class EmbeddingGenerator(ABC):

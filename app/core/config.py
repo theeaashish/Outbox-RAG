@@ -12,6 +12,11 @@ class StorageBackend(StrEnum):
     S3 = "s3"
 
 
+class EmbeddingProvider(StrEnum):
+    GEMINI = "gemini"
+    JINA = "jina"
+
+
 class Environment(StrEnum):
     DEVELOPMENT = "development"
     TESTING = "testing"
@@ -62,6 +67,16 @@ class Settings(BaseSettings):
     gemini_chat_model: str = Field(default="gemini-3.5-flash-lite")
 
     gemini_embedding_model: str = Field(default="gemini-embedding-001")
+
+    # embeddings provider
+
+    embedding_provider: EmbeddingProvider = Field(default=EmbeddingProvider.GEMINI)
+
+    # jina embeddings
+
+    jina_api_key: SecretStr = Field(default=SecretStr(""))
+
+    jina_embedding_model: str = Field(default="jina-embeddings-v3")
 
     gemini_chat_temperature: float = Field(default=0.2, ge=0.0, le=1.0)
 

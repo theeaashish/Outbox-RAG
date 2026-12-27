@@ -3,10 +3,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
-from app.db.models import Project
+from app.db.models import Document, KnowledgeBase, Project
 from app.repositories.base import BaseRepository
 
 
@@ -40,3 +40,27 @@ class ProjectRepository(BaseRepository[Project]):
             .offset(offset)
         )
         return self.db.scalars(statement).all()
+
+    def document_summary(
+        self, *, user_id: UUID, project_ids: list[UUID]
+    ) -> tuple[dict[UUID, int], Sequence[Document]]:
+        owned = (
+            KnowledgeBase.user_id == user_id,
+            KnowledgeBase.project_id.in_(project_ids),
+        )
+        counts = (
+            select(KnowledgeBase.id, func.count(Document.id))
+            .outerjoin(Document, Document.knowledge_base_id == KnowledgeBase.id)
+            .where(*owned)
+            .group_by(KnowledgeBase.id)
+        )
+        recent = (
+            select(Document)
+            .join(KnowledgeBase, Document.knowledge_base_id == KnowledgeBase.id)
+            .where(*owned)
+            .order_by(Document.created_at.desc(), Document.id.desc())
+            .limit(6)
+        )
+        return dict(self.db.execute(counts).tuples().all()), self.db.scalars(
+            recent
+        ).all()

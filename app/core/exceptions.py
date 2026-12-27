@@ -130,6 +130,17 @@ class DatabaseException(AppException):
         )
 
 
+class FinalizationTimeout(DatabaseException):
+    """The answer could not be confirmed within its persistence budget."""
+
+    code = "FINALIZATION_TIMEOUT"
+
+    def __init__(self) -> None:
+        """Initialize the timeout exception with a safe client-facing message."""
+
+        super().__init__("Assistant response timed out while saving")
+
+
 class StorageException(AppException):
     """Raised when a storage operation fails"""
 

@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import logging
-import math
 from collections.abc import Sequence
 from threading import Lock
 from time import perf_counter
-from typing import Any
 
 from google import genai
 from google.genai import types
@@ -19,7 +17,7 @@ from app.core.ai._gemini_transport import (
     gemini_request_http_options,
 )
 from app.core.ai.classification import classify_ai_exception
-from app.core.ai.embeddings.base import EmbeddingGenerator
+from app.core.ai.embeddings.base import EmbeddingGenerator, validate_embedding_vector
 from app.core.config import settings
 from app.core.constants import EMBEDDING_DIMENSION
 from app.core.exceptions import AIServiceException, ValidationException
@@ -49,42 +47,7 @@ class GeminiEmbeddingGenerator(EmbeddingGenerator):
                 output_dimensionality=EMBEDDING_DIMENSION,
             )
 
-    @staticmethod
-    def _validate_vector(embedding: Any) -> list[float]:
-        """Validate embedding vector structure, dimension, and numeric finiteness.
-
-        Treats missing, non-numeric, wrong-dimension, or non-finite values
-        as permanent contract violations.
-        """
-        if (
-            embedding is None
-            or not isinstance(embedding, Sequence)
-            or isinstance(embedding, (str, bytes))
-        ):
-            raise AIServiceException(
-                "Provider returned malformed non-sequence embedding vector"
-            )
-
-        if len(embedding) != EMBEDDING_DIMENSION:
-            raise AIServiceException(
-                f"Embedding dimension mismatch: expected {EMBEDDING_DIMENSION}, "
-                f"got {len(embedding)}"
-            )
-
-        validated: list[float] = []
-        for val in embedding:
-            if isinstance(val, bool) or not isinstance(val, (int, float)):
-                raise AIServiceException(
-                    f"Embedding vector contains non-numeric value: {val!r}"
-                )
-            fval = float(val)
-            if not math.isfinite(fval):
-                raise AIServiceException(
-                    f"Embedding vector contains non-finite value: {fval}"
-                )
-            validated.append(fval)
-
-        return validated
+    _validate_vector = staticmethod(validate_embedding_vector)
 
     def _embed_bounded_query(self, text: str, timeout_seconds: float) -> list[float]:
         deadline = ProviderRequestDeadline(timeout_seconds)
