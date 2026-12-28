@@ -652,7 +652,8 @@ def test_on_token_claimed_callback_invoked_on_claim() -> None:
 def test_ingestion_sanitizes_nul_and_control_bytes_before_chunking() -> None:
     document = _pending_document()
     service, _db, _doc_repo, chunk_repo = _build_service(document=document)
-    parser = service._parser_registry.get_parser(extension=".pdf")  # type: ignore[attr-defined]
+    parser = service._parser_registry.get_parser(extension=".pdf")
+    assert isinstance(parser, MagicMock)
     parser.parse.return_value = ParsedDocument(
         metadata=DocumentMetadata(title="NIST\x00.pdf", page_count=1),
         blocks=(
@@ -668,7 +669,8 @@ def test_ingestion_sanitizes_nul_and_control_bytes_before_chunking() -> None:
     token = service.process_document(document_id=document.id)
 
     assert token is not None
-    normalized_arg = service._chunker.split.call_args.kwargs["document"]  # type: ignore[attr-defined]
+    assert isinstance(service._chunker, MagicMock)
+    normalized_arg = service._chunker.split.call_args.kwargs["document"]
     assert normalized_arg.metadata.title == "NIST.pdf"
     assert (
         normalized_arg.blocks[0].text == "centered binomial distribution. \nnext line"
