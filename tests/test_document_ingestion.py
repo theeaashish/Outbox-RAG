@@ -431,6 +431,10 @@ def test_raises_when_parser_returns_empty_text() -> None:
     service, db, document_repository, _ = _build_service(document=document)
 
     parser = MagicMock()
+    parser.parse.return_value = ParsedDocument(
+        metadata=DocumentMetadata(title=None, page_count=1),
+        blocks=(),
+    )
     parser.extract_text.return_value = "   "
     parser_registry = MagicMock()
     parser_registry.get_parser.return_value = parser
@@ -643,3 +647,31 @@ def test_on_token_claimed_callback_invoked_on_claim() -> None:
     assert token is not None
     assert len(captured_tokens) == 1
     assert captured_tokens[0] == token
+
+
+def test_ingestion_sanitizes_nul_and_control_bytes_before_chunking() -> None:
+    document = _pending_document()
+    service, _db, _doc_repo, chunk_repo = _build_service(document=document)
+    parser = service._parser_registry.get_parser(extension=".pdf")  # type: ignore[attr-defined]
+    parser.parse.return_value = ParsedDocument(
+        metadata=DocumentMetadata(title="NIST\x00.pdf", page_count=1),
+        blocks=(
+            Block(
+                type=BlockType.PARAGRAPH,
+                text="centered binomial distribution.\x00 \x01\r\nnext line\x10",
+                page_number=51,
+                block_index=0,
+            ),
+        ),
+    )
+
+    token = service.process_document(document_id=document.id)
+
+    assert token is not None
+    normalized_arg = service._chunker.split.call_args.kwargs["document"]  # type: ignore[attr-defined]
+    assert normalized_arg.metadata.title == "NIST.pdf"
+    assert (
+        normalized_arg.blocks[0].text == "centered binomial distribution. \nnext line"
+    )
+    assert "\x00" not in normalized_arg.blocks[0].text
+    chunk_repo.create.assert_called()

@@ -11,6 +11,9 @@ wheels/
 
 .env
 
+# PDFs saved by the local storage backend
+/uploads/
+
 # Testing & Coverage
 .coverage
 .pytest_cache/

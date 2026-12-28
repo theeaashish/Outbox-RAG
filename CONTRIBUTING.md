@@ -9,34 +9,28 @@ Thank you for your interest in contributing to **Outbox-RAG**! Whether you are f
 - **Improve Docs:** Clarify architecture notes, API docs, or setup instructions.
 - **Submit Code:** Fix open issues, add tests, or improve worker resilience and retrieval quality.
 
-## Local Setup
+## Local setup
 
-1. Fork the repository and clone your fork.
-2. Install dependencies and start PostgreSQL (`pgvector`) + Redis:
-   ```bash
-   make env
-   make sync
-   make docker-up
-   make migrate
-   ```
-3. Configure `.env` with your `GOOGLE_API_KEY`, `STORAGE_BACKEND=local`, and `CURSOR_SIGNING_KEY`.
-4. Start the API (`make dev`), Celery worker, and Celery Beat scheduler as described in [README.md](README.md).
+1. Fork the repository and clone your fork. Open a terminal in the project folder.
+2. Follow the [local setup guide](README.md#local-setup) to configure `.env`, start PostgreSQL and Redis, and run the migrations. Use a development database for integration tests.
+3. Start the API, worker, and scheduler. [Try the PDF walkthrough](README.md#ask-your-first-question) to check that uploads, search, and chat work together.
 
-## Pull Request Checklist
+The local setup uses separate database and Redis containers. The `make docker-up` command runs the production Compose stack and expects an external PostgreSQL database.
 
-Before submitting a PR, please run the quality gates:
+## Before opening a pull request
+
+Run the checks from the repository folder.
 
 ```bash
-make format     # Format with Ruff
-make check      # Lint with Ruff + static type check with BasedPyright
-make test-cov   # Run Pytest test suite
-make verify     # Full pre-commit verification
+make format     # Format Python code with Ruff
+make verify     # Check formatting, lint, types, and tests
+make test-cov   # Optional coverage report
 ```
 
 - Keep PRs focused on a single concern with a clear description.
 - Include tests for bug fixes and new behavior.
 - Update documentation (`README.md` or `docs/`) when changing API contracts or configuration.
-- Never commit secrets, API keys, or `.env` files.
+- Keep API keys, `.env` files, and local uploads out of Git.
 
 ## Companion Frontend
 
